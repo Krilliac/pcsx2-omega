@@ -24,6 +24,8 @@
 #include "IopBios.h"
 #include "MTGS.h"
 #include "MTVU.h"
+#include "OmegaFrontendTrace.h"
+#include "OmegaVumReadTrace.h"
 #include "PINE.h"
 #include "Patch.h"
 #include "PerformanceMetrics.h"
@@ -1642,6 +1644,16 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 			return VMBootResult::StartupFailure;
 		}
 	}
+	if (!OmegaVumReadTrace::RequireArmedAfterBoot())
+	{
+		Shutdown(false);
+		return VMBootResult::StartupFailure;
+	}
+	if (!OmegaFrontendTrace::RequireArmedAfterBoot())
+	{
+		Shutdown(false);
+		return VMBootResult::StartupFailure;
+	}
 
 	PerformanceMetrics::Clear();
 	return VMBootResult::StartupSuccess;
@@ -1659,6 +1671,8 @@ void VMManager::Shutdown(bool save_resume_state)
 	if (THREAD_VU1)
 		vu1Thread.WaitVU();
 	MTGS::WaitGS();
+	OmegaFrontendTrace::Shutdown();
+	OmegaVumReadTrace::Shutdown();
 
 	if (!GSDumpReplayer::IsReplayingDump() && save_resume_state)
 	{
@@ -1782,6 +1796,9 @@ void VMManager::Reset()
 	if (!GSDumpReplayer::IsReplayingDump() && Achievements::ResetHardcoreMode(false))
 		ApplySettings();
 
+	OmegaVumReadTrace::OnVmResetStarted();
+	OmegaFrontendTrace::OnVmResetStarted();
+
 	vu1Thread.WaitVU();
 	vu1Thread.Reset();
 	MTGS::WaitGS();
@@ -1902,8 +1919,39 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 
 	Host::OnSaveStateLoading(filename);
 
+	OmegaVumReadTrace::OnSavestateLoadStarted();
+	OmegaFrontendTrace::OnSavestateLoadStarted();
 	if (!SaveState_UnzipFromDisk(filename, error))
+	{
+		OmegaVumReadTrace::OnSavestateLoadFailed();
+		OmegaFrontendTrace::OnSavestateLoadFailed();
 		return false;
+	}
+	const bool vum_trace_prepared = OmegaVumReadTrace::PrepareAfterSavestateLoad();
+	const bool frontend_trace_prepared = OmegaFrontendTrace::PrepareAfterSavestateLoad();
+	if (!vum_trace_prepared || !frontend_trace_prepared)
+	{
+		OmegaVumReadTrace::AbortSavestateArm();
+		OmegaFrontendTrace::AbortSavestateArm();
+		Error::SetString(error,
+			"An Omega evidence producer rejected the coordinated savestate arming transaction; see the console diagnostic.");
+		Host::RequestVMShutdown(false, false, false);
+		return false;
+	}
+
+	// No guest execution occurs between these emulation-thread commits. If either producer
+	// rejects its prepared state, immediately disarm/fail both before returning to a caller.
+	const bool vum_trace_committed = OmegaVumReadTrace::CommitPreparedArm();
+	const bool frontend_trace_committed = OmegaFrontendTrace::CommitPreparedArm();
+	if (!vum_trace_committed || !frontend_trace_committed)
+	{
+		OmegaVumReadTrace::AbortSavestateArm();
+		OmegaFrontendTrace::AbortSavestateArm();
+		Error::SetString(error,
+			"An Omega evidence producer rejected the coordinated savestate arm commit; see the console diagnostic.");
+		Host::RequestVMShutdown(false, false, false);
+		return false;
+	}
 
 	Host::OnSaveStateLoaded(filename, true);
 	if (g_InputRecording.isActive())
@@ -2919,6 +2967,8 @@ void VMManager::Internal::VSyncOnCPUThread()
 	Achievements::FrameUpdate();
 
 	PollDiscordPresence();
+	OmegaFrontendTrace::OnVSync();
+	OmegaVumReadTrace::OnVSync();
 }
 
 void VMManager::Internal::PollInputOnCPUThread()
@@ -2942,6 +2992,7 @@ void VMManager::Internal::PollInputOnCPUThread()
 		// so we can either read from it, or overwrite it!
 		g_InputRecording.handleControllerDataUpdate();
 	}
+	OmegaFrontendTrace::OnInputPolled();
 }
 
 void VMManager::CheckForCPUConfigChanges(const Pcsx2Config& old_config)

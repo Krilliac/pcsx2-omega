@@ -51,6 +51,24 @@ oprofile_data/
 *.p2m2_backup
 *.p2m2_SaveState.p2s
 
+# Omega research inputs and private outputs must stay outside every worktree.
+/omega-inputs/
+/omega-private/
+/omega-output/
+*.iso
+*.chd
+*.cso
+*.zso
+*.mdf
+*.nrg
+*.mcd
+*.mcr
+*.ps2
+*.vm2
+*.part
+[Bb][Ii][Oo][Ss]*.bin
+[Ss][Cc][Pp][Hh]*.bin
+
 # Visual Studio upgrades
 /Backup*
 /UpgradeLog*.htm
