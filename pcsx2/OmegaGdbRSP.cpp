@@ -360,12 +360,19 @@ namespace OmegaGdbRSP
 		if (packet.empty() || (packet.front() != 'Z' && packet.front() != 'z'))
 			return BreakpointPacketKind::NotBreakpoint;
 
-		// Types 1 through 4 are hardware breakpoints and the three watchpoint
-		// flavours. This endpoint implements none of them, and only an empty reply
-		// says so: an "E01" reply tells the client the type is implemented and this
-		// particular insertion failed, so it keeps requesting them on every resume
-		// instead of falling back to software breakpoints.
-		if (packet.size() >= 2 && packet[1] >= '1' && packet[1] <= '4')
+		// Type 0 is the only type this endpoint implements. Types 1 through 4 are
+		// hardware breakpoints and the three watchpoint flavours; every other type
+		// is unassigned in RSP today and reserved for future use. All of them must
+		// draw an empty reply, which is RSP's response for a packet the stub does
+		// not recognize. An "E01" reply instead tells the client the type exists and
+		// this particular insertion failed, so it keeps requesting the type on every
+		// resume rather than falling back to software breakpoints. Enumerating only
+		// the types that exist today would answer a type added later with that same
+		// misleading error.
+		//
+		// A bare "z"/"Z" carries no type field, so it is not a recognizable request
+		// for some other type. It stays a malformed z0/Z0 and keeps "E01".
+		if (packet.size() >= 2 && packet[1] != '0')
 			return BreakpointPacketKind::Unsupported;
 
 		const std::optional<BreakpointRequest> parsed = ParseSoftwareBreakpoint(packet);

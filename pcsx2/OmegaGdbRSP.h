@@ -117,11 +117,13 @@ namespace OmegaGdbRSP
 	{
 		// Not a z/Z packet at all.
 		NotBreakpoint,
-		// A z/Z type this endpoint does not implement. RSP requires an empty reply
-		// so the client marks the type unsupported; an error reply would instead
-		// claim the type exists and merely failed.
+		// A z/Z packet naming any type other than 0, whether it is one of the types
+		// RSP assigns today or one added later. RSP requires an empty reply so the
+		// client marks the type unsupported; an error reply would instead claim the
+		// type exists and merely failed.
 		Unsupported,
-		// A z0/Z0 request this endpoint refuses. Answered with an error reply.
+		// A z0/Z0 request this endpoint refuses, or a z/Z packet carrying no type
+		// field at all. Answered with an error reply.
 		Malformed,
 		// A well-formed z0/Z0 request.
 		SoftwareBreakpoint,
