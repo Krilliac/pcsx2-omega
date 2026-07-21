@@ -1106,6 +1106,12 @@
     <ClCompile Include="VMManager.cpp">
       <Filter>System</Filter>
     </ClCompile>
+    <ClCompile Include="OmegaFrontendTrace.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="OmegaVumReadTrace.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
     <ClCompile Include="GS\Renderers\HW\GSTextureReplacements.cpp">
       <Filter>System\Ps2\GS\Renderers\Hardware</Filter>
     </ClCompile>
@@ -2059,6 +2065,12 @@
     </ClInclude>
     <ClInclude Include="GS.h" />
     <ClInclude Include="VMManager.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="OmegaFrontendTrace.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="OmegaVumReadTrace.h">
       <Filter>System</Filter>
     </ClInclude>
     <ClInclude Include="GS\Renderers\HW\GSTextureReplacements.h">

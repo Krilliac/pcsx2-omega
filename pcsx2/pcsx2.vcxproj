@@ -413,6 +413,8 @@
     <ClCompile Include="USB\usb-printer\usb-printer.cpp" />
     <ClCompile Include="USB\USB.cpp" />
     <ClCompile Include="VMManager.cpp" />
+    <ClCompile Include="OmegaFrontendTrace.cpp" />
+    <ClCompile Include="OmegaVumReadTrace.cpp" />
     <ClCompile Include="windows\Optimus.cpp" />
     <ClCompile Include="Pcsx2Config.cpp" />
     <ClCompile Include="SaveState.cpp" />
@@ -887,6 +889,8 @@
     <ClInclude Include="Vif_Dynarec.h" />
     <ClInclude Include="Vif_HashBucket.h" />
     <ClInclude Include="VMManager.h" />
+    <ClInclude Include="OmegaFrontendTrace.h" />
+    <ClInclude Include="OmegaVumReadTrace.h" />
     <ClInclude Include="vtlb.h" />
     <ClInclude Include="MTVU.h" />
     <ClInclude Include="VU.h" />

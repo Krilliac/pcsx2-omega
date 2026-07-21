@@ -6,3 +6,6 @@
 *.props text eol=crlf
 *.vcxproj text eol=crlf
 *.vcxproj.filters text eol=crlf
+
+# Published mailbox patches are immutable byte artifacts with recorded SHA-256.
+omega-patches/*.patch -text -whitespace

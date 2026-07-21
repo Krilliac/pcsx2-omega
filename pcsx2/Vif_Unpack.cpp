@@ -6,6 +6,7 @@
 #include "Vif_Dma.h"
 #include "Vif_Dynarec.h"
 #include "MTVU.h"
+#include "OmegaVumReadTrace.h"
 
 enum UnpackOffset {
 	OFFSET_X = 0,
@@ -337,6 +338,10 @@ _vifT int nVifUnpack(const u8* data)
 	const uint ret    = std::min(vif.vifpacketsize, vif.tag.size);
 	const bool isFill = (vifRegs.cycle.cl < wl);
 	s32        size   = ret << 2;
+
+	if constexpr (idx == 1)
+		OmegaVumReadTrace::OnVif1Unpack(reinterpret_cast<const u32*>(data),
+			static_cast<u32>(ret), static_cast<u32>(vifRegs.num));
 
 	if (ret == vif.tag.size) // Full Transfer
 	{

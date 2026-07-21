@@ -92,6 +92,8 @@ set(pcsx2Sources
 	MMI.cpp
 	MTGS.cpp
 	MTVU.cpp
+	OmegaFrontendTrace.cpp
+	OmegaVumReadTrace.cpp
 	Patch.cpp
 	Pcsx2Config.cpp
 	PerformanceMetrics.cpp
@@ -173,6 +175,8 @@ set(pcsx2Headers
 	MTVU.h
 	Memory.h
 	MemoryTypes.h
+	OmegaFrontendTrace.h
+	OmegaVumReadTrace.h
 	Patch.h
 	PerformanceMetrics.h
 	PrecompiledHeader.h

@@ -8,6 +8,8 @@
 #include "GS.h"
 #include "Host.h"
 #include "Memory.h"
+#include "OmegaFrontendTrace.h"
+#include "OmegaVumReadTrace.h"
 #include "Patch.h"
 #include "R3000A.h"
 #include "R5900OpcodeTables.h"
@@ -1591,8 +1593,23 @@ void dynarecMemcheck(size_t i)
 	recExitExecution();
 }
 
-void recMemcheck(u32 op, u32 bits, bool store)
+static void omegaTraceEeLoad(const u32 standardized_address, const u32 packed_tokens)
 {
+	constexpr u32 vum_token_mask = (1U << 17) - 1U;
+	const u32 vum_token = packed_tokens & vum_token_mask;
+	const u32 frontend_token = packed_tokens >> 17;
+	if (vum_token != 0)
+		OmegaVumReadTrace::OnEeLoad(standardized_address, vum_token);
+	if (frontend_token != 0)
+		OmegaFrontendTrace::OnEeLoad(standardized_address, frontend_token);
+}
+
+void recMemcheck(u32 op, u32 bits, bool store, u32 site_pc)
+{
+	const u32 trace_site_token = (!store && OmegaVumReadTrace::IsArmed()) ?
+		OmegaVumReadTrace::RegisterEeLoadSite(site_pc, bits / 8) : 0;
+	const u32 frontend_site_token = OmegaFrontendTrace::IsArmed() ?
+		OmegaFrontendTrace::RegisterEeLoadSite(site_pc, bits / 8, store) : 0;
 	iFlushCall(FLUSH_EVERYTHING | FLUSH_PC);
 
 	// compute accessed address
@@ -1600,8 +1617,9 @@ void recMemcheck(u32 op, u32 bits, bool store)
 	_eeMoveGPRtoR(ecx, (op >> 21) & 0x1F, false);
 	if (static_cast<s16>(op) != 0)
 		xADD(ecx, static_cast<s16>(op));
-	if (bits == 128)
-		xAND(ecx, ~0x0F);
+	const OPCODE& accessed_opcode = GetInstruction(op);
+	if (bits == 128 || (accessed_opcode.flags & (IS_LEFT | IS_RIGHT)) != 0)
+		xAND(ecx, ~static_cast<int>(bits / 8 - 1));
 
 	xFastCall((void*)standardizeBreakpointAddress, ecx);
 	xMOV(ecx, eax);
@@ -1641,6 +1659,16 @@ void recMemcheck(u32 op, u32 bits, bool store)
 		next1.SetTarget();
 		next2.SetTarget();
 	}
+
+	constexpr u32 vum_token_mask = (1U << 17) - 1U;
+	pxAssert(trace_site_token <= vum_token_mask);
+	pxAssert(frontend_site_token < (1U << 15));
+	const u32 packed_trace_tokens = trace_site_token | (frontend_site_token << 17);
+	if (packed_trace_tokens != 0)
+	{
+		xMOV(edx, packed_trace_tokens);
+		xFastCall((void*)omegaTraceEeLoad, ecx, edx);
+	}
 }
 
 bool encodeBreakpoint()
@@ -1661,25 +1689,38 @@ bool encodeMemcheck()
 		return false;
 
 	const u32 op = memRead32(needed == 2 ? pc + 4 : pc);
+	const u32 site_pc = needed == 2 ? pc + 4 : pc;
 	const OPCODE& opcode = GetInstruction(op);
+	if ((opcode.flags & IS_MEMORY) == 0)
+	{
+		if (OmegaFrontendTrace::IsArmed())
+			OmegaFrontendTrace::OnUnsupportedEeAccess(site_pc);
+		return true;
+	}
 
 	const bool store = (opcode.flags & IS_STORE) != 0;
 	switch (opcode.flags & MEMTYPE_MASK)
 	{
 		case MEMTYPE_BYTE:
-			recMemcheck(op, 8, store);
+			recMemcheck(op, 8, store, site_pc);
 			break;
 		case MEMTYPE_HALF:
-			recMemcheck(op, 16, store);
+			recMemcheck(op, 16, store, site_pc);
 			break;
 		case MEMTYPE_WORD:
-			recMemcheck(op, 32, store);
+			recMemcheck(op, 32, store, site_pc);
 			break;
 		case MEMTYPE_DWORD:
-			recMemcheck(op, 64, store);
+			recMemcheck(op, 64, store, site_pc);
 			break;
 		case MEMTYPE_QWORD:
-			recMemcheck(op, 128, store);
+			recMemcheck(op, 128, store, site_pc);
+			break;
+		default:
+			if (!store && OmegaVumReadTrace::IsArmed())
+				OmegaVumReadTrace::OnUnsupportedEeLoad();
+			if (OmegaFrontendTrace::IsArmed())
+				OmegaFrontendTrace::OnUnsupportedEeAccess(site_pc);
 			break;
 	}
 	return true;
@@ -1840,6 +1881,8 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 			return;
 		}
 	}
+	if (delayslot && (OmegaVumReadTrace::IsArmed() || OmegaFrontendTrace::IsArmed()))
+		encodeMemcheck();
 	// Check for NOP
 	if (cpuRegs.code == 0x00000000)
 	{
