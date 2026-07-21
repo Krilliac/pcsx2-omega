@@ -57,6 +57,60 @@ namespace OmegaGdbRSP
 			return true;
 		}
 
+		bool ParseDecimalU64(const std::string_view text, u64* value)
+		{
+			if (text.empty())
+				return false;
+
+			u64 parsed = 0;
+			for (const char c : text)
+			{
+				if (c < '0' || c > '9')
+					return false;
+				const u64 digit = static_cast<u64>(c - '0');
+				if (parsed > ((std::numeric_limits<u64>::max() - digit) / 10))
+					return false;
+				parsed = (parsed * 10) + digit;
+			}
+
+			*value = parsed;
+			return true;
+		}
+
+		struct BreakpointPacketFields
+		{
+			u64 type = 0;
+			u64 address = 0;
+			u64 kind = 0;
+		};
+
+		bool ParseBreakpointPacketFields(const std::string_view packet, BreakpointPacketFields* fields)
+		{
+			if (packet.empty() || (packet.front() != 'Z' && packet.front() != 'z'))
+				return false;
+
+			const size_t type_comma = packet.find(',', 1);
+			if (type_comma == std::string_view::npos)
+				return false;
+			const size_t address_comma = packet.find(',', type_comma + 1);
+			if (address_comma == std::string_view::npos ||
+				packet.find(',', address_comma + 1) != std::string_view::npos)
+			{
+				return false;
+			}
+
+			BreakpointPacketFields parsed;
+			if (!ParseDecimalU64(packet.substr(1, type_comma - 1), &parsed.type) ||
+				!ParseHexU64(packet.substr(type_comma + 1, address_comma - type_comma - 1), &parsed.address) ||
+				!ParseHexU64(packet.substr(address_comma + 1), &parsed.kind))
+			{
+				return false;
+			}
+
+			*fields = parsed;
+			return true;
+		}
+
 		template <typename T>
 		void AppendLittleEndian(std::vector<u8>* output, T value)
 		{
@@ -337,22 +391,16 @@ namespace OmegaGdbRSP
 
 	std::optional<BreakpointRequest> ParseSoftwareBreakpoint(const std::string_view packet)
 	{
-		if (packet.size() < 6 || (packet.front() != 'Z' && packet.front() != 'z') || packet[1] != '0' || packet[2] != ',')
-			return std::nullopt;
-
-		const size_t comma = packet.find(',', 3);
-		if (comma == std::string_view::npos || packet.find(',', comma + 1) != std::string_view::npos)
-			return std::nullopt;
-
-		u64 address = 0;
-		u64 kind = 0;
-		if (!ParseHexU64(packet.substr(3, comma - 3), &address) || !ParseHexU64(packet.substr(comma + 1), &kind) ||
-			address > std::numeric_limits<u32>::max() || (address & 3) != 0 || kind != 4)
+		BreakpointPacketFields fields;
+		if (!ParseBreakpointPacketFields(packet, &fields) || packet.size() < 3 || packet[1] != '0' ||
+			packet[2] != ',' || fields.type != 0 ||
+			fields.address > std::numeric_limits<u32>::max() || (fields.address & 3) != 0 || fields.kind != 4)
 		{
 			return std::nullopt;
 		}
 
-		return BreakpointRequest{packet.front() == 'Z', static_cast<u32>(address), static_cast<u32>(kind)};
+		return BreakpointRequest{
+			packet.front() == 'Z', static_cast<u32>(fields.address), static_cast<u32>(fields.kind)};
 	}
 
 	BreakpointPacketKind ClassifyBreakpointPacket(const std::string_view packet, BreakpointRequest* request)
@@ -360,19 +408,15 @@ namespace OmegaGdbRSP
 		if (packet.empty() || (packet.front() != 'Z' && packet.front() != 'z'))
 			return BreakpointPacketKind::NotBreakpoint;
 
-		// Type 0 is the only type this endpoint implements. Types 1 through 4 are
-		// hardware breakpoints and the three watchpoint flavours; every other type
-		// is unassigned in RSP today and reserved for future use. All of them must
-		// draw an empty reply, which is RSP's response for a packet the stub does
-		// not recognize. An "E01" reply instead tells the client the type exists and
-		// this particular insertion failed, so it keeps requesting the type on every
-		// resume rather than falling back to software breakpoints. Enumerating only
-		// the types that exist today would answer a type added later with that same
-		// misleading error.
-		//
-		// A bare "z"/"Z" carries no type field, so it is not a recognizable request
-		// for some other type. It stays a malformed z0/Z0 and keeps "E01".
-		if (packet.size() >= 2 && packet[1] != '0')
+		BreakpointPacketFields fields;
+		if (!ParseBreakpointPacketFields(packet, &fields))
+			return BreakpointPacketKind::Malformed;
+
+		// Type 0 is the only type this endpoint implements. A syntactically valid
+		// request for any other numeric type draws the empty reply RSP reserves for
+		// an unrecognized breakpoint type. Parse the complete field first: treating
+		// any non-'0' byte as a type would also hide malformed and truncated packets.
+		if (fields.type != 0)
 			return BreakpointPacketKind::Unsupported;
 
 		const std::optional<BreakpointRequest> parsed = ParseSoftwareBreakpoint(packet);
@@ -381,6 +425,23 @@ namespace OmegaGdbRSP
 
 		*request = *parsed;
 		return BreakpointPacketKind::SoftwareBreakpoint;
+	}
+
+	std::string_view SelectBreakpointReplyPayload(
+		const BreakpointPacketKind kind, const bool software_breakpoint_succeeded)
+	{
+		switch (kind)
+		{
+			case BreakpointPacketKind::Unsupported:
+				return {};
+			case BreakpointPacketKind::SoftwareBreakpoint:
+				return software_breakpoint_succeeded ? "OK" : "E01";
+			case BreakpointPacketKind::Malformed:
+			case BreakpointPacketKind::NotBreakpoint:
+				return "E01";
+		}
+
+		return "E01";
 	}
 
 	bool IsSupportedThreadSelect(const std::string_view packet)

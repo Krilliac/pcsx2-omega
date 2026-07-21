@@ -786,22 +786,21 @@ namespace OmegaGdbServer
 			if (packet.front() == 'Z' || packet.front() == 'z')
 			{
 				OmegaGdbRSP::BreakpointRequest request;
-				switch (OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request))
+				const OmegaGdbRSP::BreakpointPacketKind kind =
+					OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request);
+				if (kind == OmegaGdbRSP::BreakpointPacketKind::SoftwareBreakpoint)
 				{
-					case OmegaGdbRSP::BreakpointPacketKind::Unsupported:
-						// Empty reply: the only way to tell the client this breakpoint
-						// type does not exist here.
-						return SendPacket(socket, generation, "");
-					case OmegaGdbRSP::BreakpointPacketKind::SoftwareBreakpoint:
-						if (!RunOnCPUThread(
-								generation, [request] { return ChangeBreakpointOnCPUThread(request); }, &result))
-						{
-							return false;
-						}
-						return SendPacket(socket, generation, result.reply);
-					default:
-						return SendPacket(socket, generation, "E01");
+					if (!RunOnCPUThread(
+							generation, [request] { return ChangeBreakpointOnCPUThread(request); }, &result))
+					{
+						return false;
+					}
+					return SendPacket(socket, generation,
+						OmegaGdbRSP::SelectBreakpointReplyPayload(kind, result.reply == "OK"));
 				}
+
+				return SendPacket(socket, generation,
+					OmegaGdbRSP::SelectBreakpointReplyPayload(kind, false));
 			}
 
 			const bool continue_request = (packet == "c");

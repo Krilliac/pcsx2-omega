@@ -208,12 +208,13 @@ TEST(OmegaGdbRSP, SoftwareBreakpointsRequireAlignedR5900Instructions)
 	EXPECT_TRUE(insert->insert);
 	EXPECT_EQ(insert->address, 0x00100000U);
 	EXPECT_TRUE(OmegaGdbRSP::ParseSoftwareBreakpoint("z0,00100000,4").has_value());
+	EXPECT_FALSE(OmegaGdbRSP::ParseSoftwareBreakpoint("Z00,00100000,4").has_value());
 	EXPECT_FALSE(OmegaGdbRSP::ParseSoftwareBreakpoint("Z0,00100002,4").has_value());
 	EXPECT_FALSE(OmegaGdbRSP::ParseSoftwareBreakpoint("Z0,00100000,2").has_value());
 	EXPECT_FALSE(OmegaGdbRSP::ParseSoftwareBreakpoint("Z1,00100000,4").has_value());
 }
 
-TEST(OmegaGdbRSP, UnsupportedBreakpointTypesAreReportedAsUnimplemented)
+TEST(OmegaGdbRSP, BreakpointPacketsAreFullyParsedBeforeClassification)
 {
 	OmegaGdbRSP::BreakpointRequest request;
 	EXPECT_EQ(OmegaGdbRSP::ClassifyBreakpointPacket("Z0,00100000,4", &request),
@@ -244,27 +245,39 @@ TEST(OmegaGdbRSP, UnsupportedBreakpointTypesAreReportedAsUnimplemented)
 			<< packet;
 	}
 
-	// Types RSP has not assigned yet are just as unimplemented, and answering them
-	// with an error would claim they exist here. This is the case that decides the
-	// behaviour of every breakpoint type added after this endpoint was written, so
-	// the classification cannot be a fixed list of the types that exist today.
-	for (const char* packet : {"Z5,00100000,4", "Z6,00100000,4", "Z7,00100000,4", "Z8,00100000,4",
-			 "Z9,00100000,4", "z5,00100000,4", "z6,00100000,4", "z7,00100000,4", "z8,00100000,4",
-			 "z9,00100000,4"})
+	// Larger numeric types, including multi-digit future values and the largest
+	// representable field, are syntactically valid but unsupported. Address and kind
+	// remain hexadecimal fields, in either case.
+	for (const char* packet : {"Z5,00100000,4", "z9,00100000,4", "Z01,00100000,4",
+			 "z0005,00100000,4", "Z10,0010000C,4", "z4096,0010000c,4",
+			 "Z18446744073709551615,00100000,4"})
 	{
 		EXPECT_EQ(OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request),
 			OmegaGdbRSP::BreakpointPacketKind::Unsupported)
 			<< packet;
 	}
 
-	// Any other present type field is a packet this stub does not recognize, and
-	// draws the same empty reply. The rest of the packet does not matter: it is
-	// never a z0/Z0, so "E01" would report on a request that was never made.
-	for (const char* packet : {"Za,00100000,4", "ZA,00100000,4", "z%,00100000,4", "Z,00100000,4",
-			 "Z1", "z4", "Z5"})
+	// Unsupported is reserved for a complete numeric type in an otherwise
+	// syntactically valid packet. Empty, non-decimal, overflowing, truncated, and
+	// junk-suffixed fields are malformed instead of being hidden as unsupported.
+	for (const char* packet : {
+			 "Z,00100000,4", // empty type field
+			 "Za,00100000,4", "ZA,00100000,4", "z%,00100000,4", // non-decimal type
+			 "Z-1,00100000,4", "Z+1,00100000,4", "Z1x,00100000,4",
+			 "Z18446744073709551616,00100000,4", // type overflows u64
+			 "Z1", "z4", // no delimiters
+			 "Z1,00100000", // no kind delimiter
+			 "Z1,,4", "Z1,00100000,", // empty address or kind
+			 "Z1,zzzzzzzz,4", // non-hexadecimal address
+			 "Z1,00100000,nothex", // non-hexadecimal kind
+			 "Z1,10000000000000000,4", // address field overflows u64
+			 "Z1,00100000,10000000000000000", // kind field overflows u64
+			 "Z1,00100000,4,", // extra delimiter
+			 "Z1,00100000,4junk", "z10,00100000,4;X1,0", // trailing junk
+		 })
 	{
 		EXPECT_EQ(OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request),
-			OmegaGdbRSP::BreakpointPacketKind::Unsupported)
+			OmegaGdbRSP::BreakpointPacketKind::Malformed)
 			<< packet;
 	}
 
@@ -282,7 +295,7 @@ TEST(OmegaGdbRSP, UnsupportedBreakpointTypesAreReportedAsUnimplemented)
 			 "Z0,00100000", // no kind field at all
 			 "Z0,zzzzzzzz,4", // address field is not hexadecimal
 			 "Z0,00100000,4;X1,0", // trailing conditional command list
-			 "Z00,00100000,4", // type field is not a bare "0"
+			 "Z00,00100000,4", // type 0 is not in its canonical single-digit form
 			 "Z0,4", // too short to be a complete request
 			 "Z0", "z0", // truncated to the type field
 			 "Z", "z", // no type field at all, so not a request for another type
@@ -308,7 +321,8 @@ TEST(OmegaGdbRSP, UnsupportedBreakpointTypesAreReportedAsUnimplemented)
 	scribbled.address = 0xdeadbeefU;
 	scribbled.kind = 0x5aU;
 	const OmegaGdbRSP::BreakpointRequest sentinel = scribbled;
-	for (const char* packet : {"Z1,00100000,4", "Z5,00100000,4", "Z0,00100002,4", "Z", "m0,4", ""})
+	for (const char* packet : {"Z1,00100000,4", "Z10,00100000,4", "Za,00100000,4",
+			 "Z0,00100002,4", "Z", "m0,4", ""})
 	{
 		OmegaGdbRSP::ClassifyBreakpointPacket(packet, &scribbled);
 		EXPECT_EQ(scribbled.insert, sentinel.insert) << packet;
@@ -319,43 +333,41 @@ TEST(OmegaGdbRSP, UnsupportedBreakpointTypesAreReportedAsUnimplemented)
 
 TEST(OmegaGdbRSP, BreakpointClassificationsMapToDistinctWireReplies)
 {
-	// The two rejections are different packets on the wire, not two spellings of a
-	// failure. OmegaGdbServer::ProcessPacket answers Unsupported with an empty
-	// payload and every other rejection with "E01"; the table below restates that
-	// mapping so a change to the classification is read together with the reply it
-	// selects. The selection itself lives in ProcessPacket, which needs a connected
-	// socket, and is not exercised here.
-	const auto rejection_reply = [](const OmegaGdbRSP::BreakpointPacketKind kind) -> std::string {
-		switch (kind)
-		{
-			case OmegaGdbRSP::BreakpointPacketKind::Unsupported:
-				return OmegaGdbRSP::FramePacket("");
-			case OmegaGdbRSP::BreakpointPacketKind::Malformed:
-			case OmegaGdbRSP::BreakpointPacketKind::NotBreakpoint:
-				return OmegaGdbRSP::FramePacket("E01");
-			case OmegaGdbRSP::BreakpointPacketKind::SoftwareBreakpoint:
-				break;
-		}
-		return "<accepted, not a rejection>";
-	};
-
-	// An empty reply is still a framed packet, not silence: GDB waits for a reply to
-	// every packet it sends and reads "$#00" as "this packet is not recognized".
+	// ProcessPacket uses this production helper for every breakpoint reply. An empty
+	// payload is still a framed packet, not silence: GDB reads it as "this packet is
+	// not recognized".
 	EXPECT_EQ(OmegaGdbRSP::FramePacket(""), "$#00");
 	EXPECT_EQ(OmegaGdbRSP::FramePacket("E01"), "$E01#a6");
+	EXPECT_EQ(OmegaGdbRSP::FramePacket("OK"), "$OK#9a");
 	EXPECT_NE(OmegaGdbRSP::FramePacket(""), OmegaGdbRSP::FramePacket("E01"));
 
 	OmegaGdbRSP::BreakpointRequest request;
-	for (const char* packet : {"Z1,00100000,4", "z4,00100000,4", "Z5,00100000,4", "z9,00100000,4"})
-		EXPECT_EQ(rejection_reply(OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request)), "$#00") << packet;
+	for (const char* packet : {"Z1,00100000,4", "z4,00100000,4", "Z10,00100000,4",
+			 "z18446744073709551615,00100000,4"})
+	{
+		const OmegaGdbRSP::BreakpointPacketKind kind = OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request);
+		EXPECT_EQ(OmegaGdbRSP::FramePacket(OmegaGdbRSP::SelectBreakpointReplyPayload(kind, false)), "$#00")
+			<< packet;
+	}
 
-	for (const char* packet : {"Z0,00100002,4", "Z0,00100000,2", "Z0", "Z"})
-		EXPECT_EQ(rejection_reply(OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request)), "$E01#a6") << packet;
+	for (const char* packet : {"Z0,00100002,4", "Z0,00100000,2", "Z0,00100000,4junk",
+			 "Za,00100000,4", "Z18446744073709551616,00100000,4", "Z0", "Z"})
+	{
+		const OmegaGdbRSP::BreakpointPacketKind kind = OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request);
+		EXPECT_EQ(OmegaGdbRSP::FramePacket(OmegaGdbRSP::SelectBreakpointReplyPayload(kind, false)), "$E01#a6")
+			<< packet;
+	}
 
-	// A well-formed z0/Z0 is neither: it reaches the CPU thread and its reply comes
-	// from the breakpoint insertion itself.
-	EXPECT_EQ(rejection_reply(OmegaGdbRSP::ClassifyBreakpointPacket("Z0,00100000,4", &request)),
-		"<accepted, not a rejection>");
+	// Successful insertion and removal both select OK. A well-formed request refused
+	// by the CPU-thread breakpoint store selects E01 through the same helper.
+	for (const char* packet : {"Z0,00100000,4", "z0,00100000,4"})
+	{
+		const OmegaGdbRSP::BreakpointPacketKind kind = OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request);
+		EXPECT_EQ(OmegaGdbRSP::FramePacket(OmegaGdbRSP::SelectBreakpointReplyPayload(kind, true)), "$OK#9a")
+			<< packet;
+		EXPECT_EQ(OmegaGdbRSP::FramePacket(OmegaGdbRSP::SelectBreakpointReplyPayload(kind, false)), "$E01#a6")
+			<< packet;
+	}
 }
 
 TEST(OmegaGdbRSP, ThreadSelectionIsNarrowAndSingleThreaded)

@@ -117,13 +117,13 @@ namespace OmegaGdbRSP
 	{
 		// Not a z/Z packet at all.
 		NotBreakpoint,
-		// A z/Z packet naming any type other than 0, whether it is one of the types
-		// RSP assigns today or one added later. RSP requires an empty reply so the
-		// client marks the type unsupported; an error reply would instead claim the
-		// type exists and merely failed.
+		// A syntactically valid z/Z packet naming a numeric type other than 0,
+		// whether it is one of the types RSP assigns today or one added later. RSP
+		// requires an empty reply so the client marks the type unsupported; an error
+		// reply would instead claim the type exists and merely failed.
 		Unsupported,
-		// A z0/Z0 request this endpoint refuses, or a z/Z packet carrying no type
-		// field at all. Answered with an error reply.
+		// A malformed z/Z packet or a z0/Z0 request this endpoint refuses. Answered
+		// with an error reply.
 		Malformed,
 		// A well-formed z0/Z0 request.
 		SoftwareBreakpoint,
@@ -132,6 +132,10 @@ namespace OmegaGdbRSP
 	std::optional<MemoryReadRequest> ParseMemoryRead(std::string_view packet);
 	std::optional<BreakpointRequest> ParseSoftwareBreakpoint(std::string_view packet);
 	BreakpointPacketKind ClassifyBreakpointPacket(std::string_view packet, BreakpointRequest* request);
+	// Selects the exact RSP payload ProcessPacket sends after classification. The
+	// success flag is consulted only for a well-formed type-0 request.
+	std::string_view SelectBreakpointReplyPayload(
+		BreakpointPacketKind kind, bool software_breakpoint_succeeded);
 	bool IsSupportedThreadSelect(std::string_view packet);
 
 	// Returns true when the query is recognized. The reply can intentionally be empty.
