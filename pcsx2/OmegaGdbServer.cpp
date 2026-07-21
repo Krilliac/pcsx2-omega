@@ -373,6 +373,16 @@ namespace OmegaGdbServer
 				return result->success;
 			}
 
+			// The queued closure is the only other thing that releases the
+			// single-flight slot, and Host::RunOnCPUThread() posts it as a queued Qt
+			// invocation that is dropped if the emulation thread's event loop is gone.
+			// Releasing it here keeps a timed-out call from locking every later client
+			// out of the CPU thread for the rest of the VM session. The closure's own
+			// release is keyed on this call id, so a late run cannot clobber a slot a
+			// newer call has since taken.
+			u64 timed_out_call = call_id;
+			s_pending_cpu_call.compare_exchange_strong(timed_out_call, 0, std::memory_order_acq_rel);
+
 			if (generation == s_generation.load(std::memory_order_acquire))
 				AbortGenerationFromSocketThread(generation);
 			return false;
