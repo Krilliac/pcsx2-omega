@@ -41,7 +41,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <netinet/in.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
@@ -124,6 +124,17 @@ namespace OmegaGdbServer
 #endif
 		}
 
+		// A signal-interrupted socket call is not a connection failure. Without this
+		// any signal delivered to the socket thread tears down the debug session.
+		bool SocketErrorIsInterrupt()
+		{
+#ifdef _WIN32
+			return false;
+#else
+			return errno == EINTR;
+#endif
+		}
+
 		bool TraceModeConflicts()
 		{
 			return OmegaFrontendTrace::IsRequested() || OmegaFrontendTrace::IsArmed() ||
@@ -174,6 +185,8 @@ namespace OmegaGdbServer
 				const int result = static_cast<int>(send(socket, data.data() + sent, static_cast<size_t>(chunk), 0));
 #endif
 #endif
+				if (result < 0 && SocketErrorIsInterrupt())
+					continue;
 				if (result <= 0)
 					return false;
 				sent += static_cast<size_t>(result);
@@ -597,15 +610,25 @@ namespace OmegaGdbServer
 
 		bool SocketReadable(const SocketHandle socket)
 		{
+#ifdef _WIN32
+			// Winsock's fd_set is a bounded handle array, not a descriptor bitmap, so
+			// FD_SET() is safe for any handle value here.
 			fd_set read_set;
 			FD_ZERO(&read_set);
 			FD_SET(socket, &read_set);
 			timeval timeout{};
 			timeout.tv_usec = 50000;
-#ifdef _WIN32
 			return select(0, &read_set, nullptr, nullptr, &timeout) > 0;
 #else
-			return select(socket + 1, &read_set, nullptr, nullptr, &timeout) > 0;
+			// poll() rather than select(): fd_set only has room for FD_SETSIZE
+			// descriptors, so FD_SET() writes past the end of the object once a
+			// descriptor reaches that limit, and a long-lived host process can hand out
+			// descriptors that high. poll() has no descriptor ceiling.
+			pollfd descriptor{};
+			descriptor.fd = socket;
+			descriptor.events = POLLIN;
+			const int result = poll(&descriptor, 1, 50);
+			return result > 0 && (descriptor.revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) != 0;
 #endif
 		}
 
@@ -626,6 +649,8 @@ namespace OmegaGdbServer
 #else
 					const int received = static_cast<int>(recv(socket, &byte, 1, 0));
 #endif
+					if (received < 0 && SocketErrorIsInterrupt())
+						continue;
 					if (received <= 0)
 						return false;
 					if (byte == 0x03)
@@ -762,6 +787,8 @@ namespace OmegaGdbServer
 #else
 				const int received = static_cast<int>(recv(socket, input.data(), input.size(), 0));
 #endif
+				if (received < 0 && SocketErrorIsInterrupt())
+					continue;
 				if (received <= 0)
 					break;
 
