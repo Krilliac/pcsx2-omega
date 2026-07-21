@@ -25,6 +25,7 @@
 #include "MTGS.h"
 #include "MTVU.h"
 #include "OmegaFrontendTrace.h"
+#include "OmegaGdbServer.h"
 #include "OmegaVumReadTrace.h"
 #include "PINE.h"
 #include "Patch.h"
@@ -292,6 +293,7 @@ void VMManager::SetState(VMState state)
 
 		SPU2::SetOutputPaused(paused);
 		Achievements::OnVMPaused(paused);
+		OmegaGdbServer::OnVmStateChanged(old_state, state);
 
 		UpdateInhibitScreensaver(!paused && EmuConfig.InhibitScreensaver);
 
@@ -309,7 +311,12 @@ void VMManager::SetState(VMState state)
 	else if (state == VMState::Stopping && old_state == VMState::Running)
 	{
 		// If stopping, break execution as soon as possible.
+		OmegaGdbServer::OnVmStateChanged(old_state, state);
 		Cpu->ExitExecution();
+	}
+	else
+	{
+		OmegaGdbServer::OnVmStateChanged(old_state, state);
 	}
 }
 
@@ -1654,6 +1661,11 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		Shutdown(false);
 		return VMBootResult::StartupFailure;
 	}
+	if (!OmegaGdbServer::StartForVm())
+	{
+		Shutdown(false);
+		return VMBootResult::StartupFailure;
+	}
 
 	PerformanceMetrics::Clear();
 	return VMBootResult::StartupSuccess;
@@ -1664,6 +1676,7 @@ void VMManager::Shutdown(bool save_resume_state)
 	// we'll probably already be stopping (this is how Qt calls shutdown),
 	// but just in case, so any of the stuff we call here knows we don't have a valid VM.
 	s_state.store(VMState::Stopping, std::memory_order_release);
+	OmegaGdbServer::Shutdown();
 
 	SetTimerResolutionIncreased(false);
 
@@ -1796,6 +1809,7 @@ void VMManager::Reset()
 	if (!GSDumpReplayer::IsReplayingDump() && Achievements::ResetHardcoreMode(false))
 		ApplySettings();
 
+	OmegaGdbServer::OnVmResetStarted();
 	OmegaVumReadTrace::OnVmResetStarted();
 	OmegaFrontendTrace::OnVmResetStarted();
 
@@ -1919,6 +1933,7 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 
 	Host::OnSaveStateLoading(filename);
 
+	OmegaGdbServer::OnSavestateLoadStarted();
 	OmegaVumReadTrace::OnSavestateLoadStarted();
 	OmegaFrontendTrace::OnSavestateLoadStarted();
 	if (!SaveState_UnzipFromDisk(filename, error))

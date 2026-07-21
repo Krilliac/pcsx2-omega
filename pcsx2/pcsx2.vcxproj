@@ -414,6 +414,8 @@
     <ClCompile Include="USB\USB.cpp" />
     <ClCompile Include="VMManager.cpp" />
     <ClCompile Include="OmegaFrontendTrace.cpp" />
+	<ClCompile Include="OmegaGdbRSP.cpp" />
+	<ClCompile Include="OmegaGdbServer.cpp" />
     <ClCompile Include="OmegaVumReadTrace.cpp" />
     <ClCompile Include="windows\Optimus.cpp" />
     <ClCompile Include="Pcsx2Config.cpp" />
@@ -890,6 +892,8 @@
     <ClInclude Include="Vif_HashBucket.h" />
     <ClInclude Include="VMManager.h" />
     <ClInclude Include="OmegaFrontendTrace.h" />
+	<ClInclude Include="OmegaGdbRSP.h" />
+	<ClInclude Include="OmegaGdbServer.h" />
     <ClInclude Include="OmegaVumReadTrace.h" />
     <ClInclude Include="vtlb.h" />
     <ClInclude Include="MTVU.h" />

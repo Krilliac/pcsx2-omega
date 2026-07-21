@@ -178,6 +178,23 @@ bool CBreakPoints::IsSteppingBreakPoint(BreakPointCpu cpu, u32 addr)
 	return bp != INVALID_BREAKPOINT && breakPoints_[bp].stepping;
 }
 
+bool BreakPointHelpers::EraseExact(
+	std::vector<BreakPoint>& breakpoints, const BreakPointCpu cpu, u32 addr, const bool temporary)
+{
+	if (cpu == BREAKPOINT_EE)
+		addr = standardizeBreakpointAddress(addr);
+
+	const auto it = std::find_if(breakpoints.begin(), breakpoints.end(), [cpu, addr, temporary](const BreakPoint& bp) {
+		const u32 candidate = (cpu == BREAKPOINT_EE) ? standardizeBreakpointAddress(bp.addr) : bp.addr;
+		return bp.cpu == cpu && candidate == addr && bp.temporary == temporary;
+	});
+	if (it == breakpoints.end())
+		return false;
+
+	breakpoints.erase(it);
+	return true;
+}
+
 void CBreakPoints::AddBreakPoint(BreakPointCpu cpu, u32 addr, bool temp, bool enabled, bool stepping)
 {
 	const size_t bp = FindBreakpoint(cpu, addr, true, temp);
@@ -215,6 +232,15 @@ void CBreakPoints::RemoveBreakPoint(BreakPointCpu cpu, u32 addr)
 
 		Update(cpu, addr);
 	}
+}
+
+bool CBreakPoints::RemoveBreakPointExact(const BreakPointCpu cpu, const u32 addr, const bool temporary)
+{
+	if (!BreakPointHelpers::EraseExact(breakPoints_, cpu, addr, temporary))
+		return false;
+
+	Update(cpu, addr);
+	return true;
 }
 
 void CBreakPoints::ChangeBreakPoint(BreakPointCpu cpu, u32 addr, bool status)
@@ -293,6 +319,18 @@ void CBreakPoints::ChangeBreakPointDescription(BreakPointCpu cpu, u32 addr, cons
 		breakPoints_[bp].description = description;
 		Update();
 	}
+}
+
+bool CBreakPoints::ChangeBreakPointDescriptionExact(
+	const BreakPointCpu cpu, const u32 addr, const bool temporary, const std::string& description)
+{
+	const size_t bp = FindBreakpoint(cpu, addr, true, temporary);
+	if (bp == INVALID_BREAKPOINT)
+		return false;
+
+	breakPoints_[bp].description = description;
+	Update(cpu, addr);
+	return true;
 }
 
 void CBreakPoints::AddMemCheck(BreakPointCpu cpu, u32 start, u32 end, MemCheckCondition cond, MemCheckResult result)
@@ -476,9 +514,6 @@ const std::vector<BreakPoint> CBreakPoints::GetBreakpoints(BreakPointCpu cpu, bo
 			return false;
 		}
 	});
-
-	if (includeTemp)
-		return breakPoints_;
 
 	return breakPoints;
 }

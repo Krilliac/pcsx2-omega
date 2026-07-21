@@ -93,6 +93,8 @@ set(pcsx2Sources
 	MTGS.cpp
 	MTVU.cpp
 	OmegaFrontendTrace.cpp
+	OmegaGdbRSP.cpp
+	OmegaGdbServer.cpp
 	OmegaVumReadTrace.cpp
 	Patch.cpp
 	Pcsx2Config.cpp
@@ -176,6 +178,8 @@ set(pcsx2Headers
 	Memory.h
 	MemoryTypes.h
 	OmegaFrontendTrace.h
+	OmegaGdbRSP.h
+	OmegaGdbServer.h
 	OmegaVumReadTrace.h
 	Patch.h
 	PerformanceMetrics.h

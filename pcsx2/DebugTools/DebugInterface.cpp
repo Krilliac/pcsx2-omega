@@ -526,6 +526,16 @@ u32 R5900DebugInterface::getPC()
 	return cpuRegs.pc;
 }
 
+u32 R5900DebugInterface::getEEShiftAmount()
+{
+	return cpuRegs.sa;
+}
+
+u32 R5900DebugInterface::getFPUAccumulator()
+{
+	return fpuRegs.ACC.UL;
+}
+
 // Taken from COP0.cpp
 bool R5900DebugInterface::getCPCOND0()
 {

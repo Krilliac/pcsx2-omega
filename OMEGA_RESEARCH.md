@@ -5,11 +5,14 @@ endorsed by the upstream PCSX2 project. The changes remain covered by the
 repository's GPL-3.0-or-later licensing terms; see `COPYING.GPLv3`.
 
 The instrumentation is disabled by default and activates only through the
-documented `OMEGA_VUM_*` or `OMEGA_FRONTEND_*` environment contracts. It adds:
+documented `OMEGA_VUM_*`, `OMEGA_FRONTEND_*`, or `OMEGA_GDB_RSP` environment
+contracts. It adds:
 
 - bounded passive tracing of selected VUM reads and VIF1 transfers;
 - bounded front-end load and transition aggregation;
 - coordinated savestate, reset, shutdown, and input lifecycle hooks;
+- a mutually exclusive, loopback-only EE GDB endpoint documented in
+  `pcsx2/OmegaGdbRSP.md`;
 - a Windows runner that isolates private inputs and emits only a validated,
   address-free aggregate report.
 

@@ -49,6 +49,14 @@ struct BreakPoint
 	}
 };
 
+namespace BreakPointHelpers
+{
+	// Erases one breakpoint matching both address and temporary state. This is
+	// intentionally separate from the legacy removal path, which also removes an
+	// overlapping temporary breakpoint.
+	bool EraseExact(std::vector<BreakPoint>& breakpoints, BreakPointCpu cpu, u32 addr, bool temporary);
+}
+
 enum MemCheckCondition
 {
 	MEMCHECK_READ = 0x01,
@@ -115,6 +123,7 @@ public:
 	static bool IsSteppingBreakPoint(BreakPointCpu cpu, u32 addr);
 	static void AddBreakPoint(BreakPointCpu cpu, u32 addr, bool temp = false, bool enabled = true, bool stepping = false);
 	static void RemoveBreakPoint(BreakPointCpu cpu, u32 addr);
+	static bool RemoveBreakPointExact(BreakPointCpu cpu, u32 addr, bool temporary);
 	static void ChangeBreakPoint(BreakPointCpu cpu, u32 addr, bool enable);
 	static void ClearAllBreakPoints();
 	static void ClearTemporaryBreakPoints();
@@ -124,6 +133,8 @@ public:
 	static void ChangeBreakPointRemoveCond(BreakPointCpu cpu, u32 addr);
 	static BreakPointCond* GetBreakPointCondition(BreakPointCpu cpu, u32 addr);
 	static void ChangeBreakPointDescription(BreakPointCpu cpu, u32 addr, const std::string& description);
+	static bool ChangeBreakPointDescriptionExact(
+		BreakPointCpu cpu, u32 addr, bool temporary, const std::string& description);
 
 	static void AddMemCheck(BreakPointCpu cpu, u32 start, u32 end, MemCheckCondition cond, MemCheckResult result);
 	static void RemoveMemCheck(BreakPointCpu cpu, u32 start, u32 end);
