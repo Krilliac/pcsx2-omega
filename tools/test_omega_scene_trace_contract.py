@@ -30,6 +30,8 @@ def verify(root: Path) -> None:
     header = (pcsx2 / "OmegaSceneTrace.h").read_text(encoding="utf-8")
     service = (pcsx2 / "OmegaSceneTrace.cpp").read_text(encoding="utf-8")
     cmake = (pcsx2 / "CMakeLists.txt").read_text(encoding="utf-8")
+    vcxproj = (pcsx2 / "pcsx2.vcxproj").read_text(encoding="utf-8")
+    vcxproj_filters = (pcsx2 / "pcsx2.vcxproj.filters").read_text(encoding="utf-8")
     vm = (pcsx2 / "VMManager.cpp").read_text(encoding="utf-8")
     dispatcher = (pcsx2 / "R5900.cpp").read_text(encoding="utf-8")
     recompiler = (pcsx2 / "x86" / "ix86-32" / "iR5900.cpp").read_text(
@@ -62,6 +64,10 @@ def verify(root: Path) -> None:
 
     for marker in ("OmegaSceneTrace.cpp", "OmegaSceneTrace.h"):
         require(cmake, marker, "PCSX2 CMake source list")
+        require(vcxproj, marker, "PCSX2 MSBuild source list")
+        require(vcxproj_filters, marker, "PCSX2 MSBuild filters")
+    require(vcxproj, "OmegaSceneTraceModel.cpp", "PCSX2 MSBuild source list")
+    require(vcxproj, "OmegaSceneTraceModel.h", "PCSX2 MSBuild source list")
     for marker in (
         "InterlockedExchange64(",
         "No unconsumed process-entry output handle was available.",

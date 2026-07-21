@@ -1109,12 +1109,18 @@
     <ClCompile Include="OmegaFrontendTrace.cpp">
       <Filter>System</Filter>
     </ClCompile>
-	<ClCompile Include="OmegaGdbRSP.cpp">
-	  <Filter>System</Filter>
-	</ClCompile>
-	<ClCompile Include="OmegaGdbServer.cpp">
-	  <Filter>System</Filter>
-	</ClCompile>
+    <ClCompile Include="OmegaGdbRSP.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="OmegaGdbServer.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="OmegaSceneTrace.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
+    <ClCompile Include="OmegaSceneTraceModel.cpp">
+      <Filter>System</Filter>
+    </ClCompile>
     <ClCompile Include="OmegaVumReadTrace.cpp">
       <Filter>System</Filter>
     </ClCompile>
@@ -2076,18 +2082,24 @@
     <ClInclude Include="OmegaFrontendTrace.h">
       <Filter>System</Filter>
     </ClInclude>
-	<ClInclude Include="OmegaGdbCall.h">
-	  <Filter>System</Filter>
-	</ClInclude>
-	<ClInclude Include="OmegaGdbLink.h">
-	  <Filter>System</Filter>
-	</ClInclude>
-	<ClInclude Include="OmegaGdbRSP.h">
-	  <Filter>System</Filter>
-	</ClInclude>
-	<ClInclude Include="OmegaGdbServer.h">
-	  <Filter>System</Filter>
-	</ClInclude>
+    <ClInclude Include="OmegaGdbCall.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="OmegaGdbLink.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="OmegaGdbRSP.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="OmegaGdbServer.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="OmegaSceneTrace.h">
+      <Filter>System</Filter>
+    </ClInclude>
+    <ClInclude Include="OmegaSceneTraceModel.h">
+      <Filter>System</Filter>
+    </ClInclude>
     <ClInclude Include="OmegaVumReadTrace.h">
       <Filter>System</Filter>
     </ClInclude>
