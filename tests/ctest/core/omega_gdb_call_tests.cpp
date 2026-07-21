@@ -5,9 +5,12 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
+#include <thread>
 
 namespace
 {
@@ -40,7 +43,105 @@ namespace
 		std::function<void()> m_on_release;
 	};
 
+	// Parks the completing thread inside Release() until the test lets it out.
+	// While it is parked the call is stably mid-completion - the result is
+	// published but the slot is still held - which is the exact window the
+	// deadline and cancel races used to be decided in, and it is reached without
+	// a single sleep or timing assumption.
+	class GatedSlot
+	{
+	public:
+		bool Release(const std::uint64_t call_id)
+		{
+			{
+				std::unique_lock<std::mutex> lock(m_mutex);
+				m_inside_release = true;
+				m_entered.notify_all();
+				m_open.wait(lock, [this] { return m_allowed; });
+			}
+			return m_slot.Release(call_id);
+		}
+
+		std::uint64_t TryAcquire() { return m_slot.TryAcquire(); }
+		std::uint64_t Active() const { return m_slot.Active(); }
+
+		// Returns once a completion is parked in Release(), i.e. once the call is
+		// mid-completion and cannot advance until AllowRelease().
+		void WaitUntilInsideRelease()
+		{
+			std::unique_lock<std::mutex> lock(m_mutex);
+			m_entered.wait(lock, [this] { return m_inside_release; });
+		}
+
+		void AllowRelease()
+		{
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				m_allowed = true;
+			}
+			m_open.notify_all();
+		}
+
+		// PendingCall invokes this only while holding its own mutex after it has
+		// observed Completing and immediately before it waits. Release() drops this
+		// slot's mutex while parked, so the opposite lock order cannot deadlock.
+		void OnCompletionWait()
+		{
+			{
+				std::lock_guard<std::mutex> lock(m_mutex);
+				m_inside_completion_wait = true;
+			}
+			m_completion_wait_entered.notify_all();
+		}
+
+		void WaitUntilCompletionWait()
+		{
+			std::unique_lock<std::mutex> lock(m_mutex);
+			m_completion_wait_entered.wait(lock, [this] { return m_inside_completion_wait; });
+		}
+
+	private:
+		OmegaGdbCall::CallSlot m_slot;
+		mutable std::mutex m_mutex;
+		std::condition_variable m_entered;
+		std::condition_variable m_open;
+		std::condition_variable m_completion_wait_entered;
+		bool m_inside_release = false;
+		bool m_allowed = false;
+		bool m_inside_completion_wait = false;
+	};
+
+	// Any exceptional test exit after a worker starts first opens the gate and
+	// then joins it, avoiding both a permanently parked worker and destruction of
+	// a joinable std::thread.
+	class GatedThreadCleanup
+	{
+	public:
+		GatedThreadCleanup(GatedSlot& slot, std::thread& thread)
+			: m_slot(slot)
+			, m_thread(thread)
+		{
+		}
+
+		~GatedThreadCleanup() { ReleaseAndJoin(); }
+
+		GatedThreadCleanup(const GatedThreadCleanup&) = delete;
+		GatedThreadCleanup& operator=(const GatedThreadCleanup&) = delete;
+
+		void ReleaseAndJoin()
+		{
+			m_slot.AllowRelease();
+			if (m_thread.joinable())
+				m_thread.join();
+		}
+
+	private:
+		GatedSlot& m_slot;
+		std::thread& m_thread;
+	};
+
 	using Call = OmegaGdbCall::PendingCall<TestResult>;
+	using GatedCall = OmegaGdbCall::PendingCall<TestResult, GatedSlot>;
 
 	constexpr std::chrono::milliseconds NO_POLL{0};
 
@@ -159,7 +260,9 @@ TEST(OmegaGdbCall, CompletionReleasesTheSlotBeforeExposingFinished)
 	// The waiter issues its next request the instant it sees Finished, so the
 	// slot has to be free by then.
 	EXPECT_EQ(releases, 1);
-	EXPECT_EQ(state_at_release, OmegaGdbCall::CallState::Running);
+	// Completing, not Running: the result and the win are already committed at
+	// this point, and only the slot hand-back is outstanding.
+	EXPECT_EQ(state_at_release, OmegaGdbCall::CallState::Completing);
 	EXPECT_EQ(call.State(), OmegaGdbCall::CallState::Finished);
 	EXPECT_EQ(slot.Active(), 0U);
 }
@@ -200,6 +303,99 @@ TEST(OmegaGdbCall, AbandonedWaitGivesUpWithoutWaitingForTheDeadline)
 	EXPECT_EQ(call.Cancel(), OmegaGdbCall::CancelOutcome::ReleasedSlot);
 	EXPECT_EQ(slot.Active(), 0U);
 	abandoned = false;
+}
+
+TEST(OmegaGdbCall, CompletionInFlightKeepsTheSlotUntilTheHandBackFinishes)
+{
+	GatedSlot slot;
+	const std::uint64_t call_id = slot.TryAcquire();
+	ASSERT_NE(call_id, 0U);
+	GatedCall call(&slot, call_id);
+	ASSERT_TRUE(call.TryClaim());
+
+	std::thread cpu([&] { call.Complete({true, "S05"}); });
+	GatedThreadCleanup cpu_cleanup(slot, cpu);
+	slot.WaitUntilInsideRelease();
+
+	// The CPU thread cannot leave Release(), so this is a stable observation and
+	// not a snapshot of a race: the call is committed to completing, and the slot
+	// is still its own.
+	EXPECT_EQ(call.State(), OmegaGdbCall::CallState::Completing);
+	EXPECT_EQ(slot.Active(), call_id);
+	EXPECT_EQ(slot.TryAcquire(), 0U);
+
+	cpu_cleanup.ReleaseAndJoin();
+
+	EXPECT_EQ(call.State(), OmegaGdbCall::CallState::Finished);
+	EXPECT_EQ(slot.Active(), 0U);
+	EXPECT_EQ(call.TakeResult().reply, "S05");
+}
+
+TEST(OmegaGdbCall, WaitForResultDoesNotAbandonACompletionInFlight)
+{
+	GatedSlot slot;
+	const std::uint64_t call_id = slot.TryAcquire();
+	ASSERT_NE(call_id, 0U);
+	GatedCall call(&slot, call_id);
+	ASSERT_TRUE(call.TryClaim());
+
+	std::thread cpu([&] { call.Complete({true, "S05"}); });
+	GatedThreadCleanup cpu_cleanup(slot, cpu);
+	slot.WaitUntilInsideRelease();
+
+	// Both give-up reasons fire at once: the deadline is long gone and the socket
+	// thread reports the session abandoned. Completion already won, so the waiter
+	// still has to come back with the result.
+	bool finished = false;
+	std::thread waiter([&] {
+		finished = call.WaitForResult(ExpiredDeadline(), NO_POLL, [] { return true; });
+	});
+	GatedThreadCleanup waiter_cleanup(slot, waiter);
+
+	// The waiter holds the call mutex, has observed Completing, and is about to
+	// enter its predicate wait. Opening the release gate cannot let the CPU thread
+	// reach Finished until that wait drops the call mutex.
+	slot.WaitUntilCompletionWait();
+	waiter_cleanup.ReleaseAndJoin();
+	cpu_cleanup.ReleaseAndJoin();
+
+	EXPECT_TRUE(finished);
+	EXPECT_EQ(call.State(), OmegaGdbCall::CallState::Finished);
+	EXPECT_EQ(slot.Active(), 0U);
+	EXPECT_EQ(call.TakeResult().reply, "S05");
+}
+
+TEST(OmegaGdbCall, CancelDuringCompletionReportsFinishedOnlyAfterTheSlotIsFree)
+{
+	GatedSlot slot;
+	const std::uint64_t call_id = slot.TryAcquire();
+	ASSERT_NE(call_id, 0U);
+	GatedCall call(&slot, call_id);
+	ASSERT_TRUE(call.TryClaim());
+
+	std::thread cpu([&] { call.Complete({true, "S05"}); });
+	GatedThreadCleanup cpu_cleanup(slot, cpu);
+	slot.WaitUntilInsideRelease();
+
+	// A cancel that lands in the completion window must not be able to answer
+	// CallbackOwnsSlot and make the caller abort a call that already succeeded,
+	// nor return before the slot it is about to reuse is back.
+	auto outcome = OmegaGdbCall::CancelOutcome::ReleasedSlot;
+	std::uint64_t active_when_cancel_returned = call_id;
+	std::thread waiter([&] {
+		outcome = call.Cancel();
+		active_when_cancel_returned = slot.Active();
+	});
+	GatedThreadCleanup waiter_cleanup(slot, waiter);
+
+	slot.WaitUntilCompletionWait();
+	waiter_cleanup.ReleaseAndJoin();
+	cpu_cleanup.ReleaseAndJoin();
+
+	EXPECT_EQ(outcome, OmegaGdbCall::CancelOutcome::AlreadyFinished);
+	EXPECT_EQ(active_when_cancel_returned, 0U);
+	EXPECT_EQ(call.State(), OmegaGdbCall::CallState::Finished);
+	EXPECT_EQ(call.TakeResult().reply, "S05");
 }
 
 TEST(OmegaGdbCall, StaleQueuedClosureCannotDisturbASessionStartedAfterIt)

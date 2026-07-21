@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <mutex>
+#include <type_traits>
 #include <utility>
 
 // Single-flight bookkeeping for the Omega GDB endpoint's socket-thread to
@@ -51,6 +52,10 @@ namespace OmegaGdbCall
 		Queued,
 		// Claimed by the CPU-thread closure, which now owns the slot.
 		Running,
+		// The closure has published its result and won the call, but has not
+		// finished handing the slot back yet. Completion has already won here, so
+		// a cancel can no longer take the call away - it can only wait.
+		Completing,
 		// Abandoned by the waiter. Whatever the closure produces is dropped.
 		Cancelled,
 		// Completed normally: the result is readable and the slot is already free.
@@ -69,14 +74,31 @@ namespace OmegaGdbCall
 		AlreadyFinished,
 	};
 
+	namespace detail
+	{
+		template <typename Slot, typename = void>
+		struct HasCompletionWaitObserver : std::false_type
+		{
+		};
+
+		template <typename Slot>
+		struct HasCompletionWaitObserver<Slot, std::void_t<decltype(std::declval<Slot&>().OnCompletionWait())>>
+			: std::true_type
+		{
+		};
+	} // namespace detail
+
 	// One socket-thread request and its CPU-thread closure. Exactly one side ever
 	// releases the slot:
 	//   * cancelled while queued  - the waiter releases and the closure does no
 	//     work, because by the time it runs the slot can belong to a newer call;
 	//   * cancelled while running - the closure keeps the slot until it returns,
 	//     then drops its result and releases;
-	//   * completed               - the closure publishes the result, releases the
-	//     slot, and only then exposes the call as finished.
+	//   * completed               - the closure commits Running -> Completing
+	//     together with the result under the mutex, releases the slot, and only
+	//     then exposes the call as finished. Completing is the point of no
+	//     return: a deadline or a cancel that arrives after it has to wait for
+	//     Finished rather than pull the call out from under the closure.
 	template <typename Result, typename Slot = CallSlot>
 	class PendingCall
 	{
@@ -122,9 +144,17 @@ namespace OmegaGdbCall
 				// A call cancelled while running has no waiter left to read the
 				// result, so keeping it would only confuse the next request.
 				if (m_state == CallState::Running)
+				{
 					m_result = std::move(result);
+					// Publishing the result and claiming the win are one step: a
+					// cancel that observed Running between the two used to take the
+					// call away from a completion that had already produced it.
+					m_state = CallState::Completing;
+				}
 			}
 
+			// Release outside the mutex - the slot is external code, and a waiter
+			// parked on Completing has to be able to reach this object's state.
 			// Release before exposing Finished: the waiter returns the moment it
 			// sees Finished and may immediately issue its next request, which has
 			// to find the slot free.
@@ -132,7 +162,7 @@ namespace OmegaGdbCall
 
 			{
 				std::lock_guard<std::mutex> lock(m_mutex);
-				if (m_state == CallState::Running)
+				if (m_state == CallState::Completing)
 					m_state = CallState::Finished;
 			}
 			m_cv.notify_all();
@@ -142,7 +172,21 @@ namespace OmegaGdbCall
 		CancelOutcome Cancel()
 		{
 			{
-				std::lock_guard<std::mutex> lock(m_mutex);
+				std::unique_lock<std::mutex> lock(m_mutex);
+				// Completion already won. Waiting for Finished is what makes the
+				// AlreadyFinished answer honest: the caller reads the result and
+				// issues its next request straight after, so the slot must be back
+				// before this returns. The wait always ends, because only a
+				// Complete() that is between its two critical sections can leave
+				// the call in Completing, and it always reaches Finished.
+				if (m_state == CallState::Completing)
+				{
+					// Tests can observe this exact state without adding anything to the
+					// production slot. This branch compiles away for CallSlot.
+					if constexpr (detail::HasCompletionWaitObserver<Slot>::value)
+						m_slot->OnCompletionWait();
+					m_cv.wait(lock, [this] { return m_state != CallState::Completing; });
+				}
 				if (m_state == CallState::Finished)
 					return CancelOutcome::AlreadyFinished;
 				const bool claimed = (m_state != CallState::Queued);
@@ -170,7 +214,15 @@ namespace OmegaGdbCall
 
 				std::unique_lock<std::mutex> lock(m_mutex);
 				// Checked after `give_up` so a completion that lands together with
-				// the deadline still wins.
+				// the deadline still wins. A completion in flight counts as landed:
+				// it has the result and the call, and only owes the slot back, so
+				// the deadline and the abandonment flags no longer decide anything.
+				if (m_state == CallState::Completing)
+				{
+					if constexpr (detail::HasCompletionWaitObserver<Slot>::value)
+						m_slot->OnCompletionWait();
+					m_cv.wait(lock, [this] { return m_state != CallState::Completing; });
+				}
 				if (m_state == CallState::Finished)
 					return true;
 				if (give_up)
