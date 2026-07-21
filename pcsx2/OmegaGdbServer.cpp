@@ -6,6 +6,7 @@
 #include "GSDumpReplayer.h"
 #include "Host.h"
 #include "OmegaFrontendTrace.h"
+#include "OmegaGdbCall.h"
 #include "OmegaGdbRSP.h"
 #include "OmegaVumReadTrace.h"
 #include "VMManager.h"
@@ -14,6 +15,7 @@
 #include "DebugTools/DebugInterface.h"
 #include "DebugTools/MIPSAnalyst.h"
 
+#include "common/Assertions.h"
 #include "common/Threading.h"
 
 #include <algorithm>
@@ -68,19 +70,15 @@ namespace OmegaGdbServer
 			std::string reply;
 		};
 
-		struct PendingCpuCall
-		{
-			std::mutex mutex;
-			std::condition_variable cv;
-			bool done = false;
-			CpuResult result;
-		};
+		using PendingCpuCall = OmegaGdbCall::PendingCall<CpuResult>;
 
 		std::thread s_thread;
 		std::atomic_bool s_enabled{false};
 		std::atomic_bool s_stop{true};
-		std::atomic<u64> s_pending_cpu_call{0};
-		std::atomic<u64> s_next_cpu_call{0};
+		// Only the socket thread ever acquires this, and every call it starts is
+		// resolved before RunOnCPUThread() returns. Lifecycle code deliberately
+		// never writes it: see Shutdown().
+		OmegaGdbCall::CallSlot s_cpu_call_slot;
 		std::atomic<SocketHandle> s_listener{INVALID_SOCKET_HANDLE};
 		std::atomic<SocketHandle> s_client{INVALID_SOCKET_HANDLE};
 		std::atomic<u64> s_generation{0};
@@ -342,16 +340,23 @@ namespace OmegaGdbServer
 
 		bool RunOnCPUThread(const u64 generation, std::function<CpuResult()> function, CpuResult* result)
 		{
-			const u64 call_id = s_next_cpu_call.fetch_add(1, std::memory_order_acq_rel) + 1;
-			u64 no_pending_call = 0;
-			if (s_stop.load(std::memory_order_acquire) || generation != s_generation.load(std::memory_order_acquire) ||
-				!s_pending_cpu_call.compare_exchange_strong(no_pending_call, call_id, std::memory_order_acq_rel))
-			{
+			if (s_stop.load(std::memory_order_acquire) || generation != s_generation.load(std::memory_order_acquire))
 				return false;
-			}
 
-			const std::shared_ptr<PendingCpuCall> call = std::make_shared<PendingCpuCall>();
-			Host::RunOnCPUThread([generation, call_id, call, function = std::move(function)]() mutable {
+			const u64 call_id = s_cpu_call_slot.TryAcquire();
+			if (call_id == 0)
+				return false;
+
+			const std::shared_ptr<PendingCpuCall> call = std::make_shared<PendingCpuCall>(&s_cpu_call_slot, call_id);
+			Host::RunOnCPUThread([generation, call, function = std::move(function)]() mutable {
+				// Claim the call before reading anything else. Host::RunOnCPUThread()
+				// posts a queued invocation that can sit in the emulation thread's
+				// event loop long after the requester gave up, and a closure that
+				// lost the claim must neither run its function nor touch the slot,
+				// which by then can already belong to a newer call.
+				if (!call->TryClaim())
+					return;
+
 				CpuResult local_result;
 				if (!s_stop.load(std::memory_order_acquire) &&
 					generation == s_generation.load(std::memory_order_acquire))
@@ -361,44 +366,38 @@ namespace OmegaGdbServer
 				if (generation != s_generation.load(std::memory_order_acquire))
 					local_result = {};
 
-				{
-					std::lock_guard lock(call->mutex);
-					call->result = std::move(local_result);
-					call->done = true;
-				}
-				u64 expected_call = call_id;
-				s_pending_cpu_call.compare_exchange_strong(expected_call, 0, std::memory_order_acq_rel);
-				call->cv.notify_one();
+				// Publishes the result, releases the slot, and only then reports the
+				// call finished, so the waiter never resumes into a fresh request
+				// while this one still owns the CPU thread.
+				call->Complete(std::move(local_result));
 			},
 				false);
 
-			std::unique_lock lock(call->mutex);
 			const auto deadline = std::chrono::steady_clock::now() + CPU_REQUEST_TIMEOUT;
-			while (!call->done && !s_stop.load(std::memory_order_acquire) &&
-				   generation == s_generation.load(std::memory_order_acquire) &&
-				   std::chrono::steady_clock::now() < deadline)
+			const bool finished = call->WaitForResult(deadline, std::chrono::milliseconds(50), [generation] {
+				return s_stop.load(std::memory_order_acquire) ||
+				       generation != s_generation.load(std::memory_order_acquire);
+			});
+
+			if (!finished)
 			{
-				call->cv.wait_for(lock, std::chrono::milliseconds(50));
-			}
-			if (call->done)
-			{
-				*result = std::move(call->result);
-				return result->success;
+				// A call that never reached the CPU thread has to give the slot back
+				// here, or one timed-out request locks every later client out of the
+				// CPU thread for the rest of the VM session. A call that is already
+				// running keeps the slot until its closure returns instead: releasing
+				// it now would let the next request reach the CPU thread underneath a
+				// closure that is still touching the session state.
+				const OmegaGdbCall::CancelOutcome outcome = call->Cancel();
+				if (outcome != OmegaGdbCall::CancelOutcome::AlreadyFinished)
+				{
+					if (generation == s_generation.load(std::memory_order_acquire))
+						AbortGenerationFromSocketThread(generation);
+					return false;
+				}
 			}
 
-			// The queued closure is the only other thing that releases the
-			// single-flight slot, and Host::RunOnCPUThread() posts it as a queued Qt
-			// invocation that is dropped if the emulation thread's event loop is gone.
-			// Releasing it here keeps a timed-out call from locking every later client
-			// out of the CPU thread for the rest of the VM session. The closure's own
-			// release is keyed on this call id, so a late run cannot clobber a slot a
-			// newer call has since taken.
-			u64 timed_out_call = call_id;
-			s_pending_cpu_call.compare_exchange_strong(timed_out_call, 0, std::memory_order_acq_rel);
-
-			if (generation == s_generation.load(std::memory_order_acquire))
-				AbortGenerationFromSocketThread(generation);
-			return false;
+			*result = call->TakeResult();
+			return result->success;
 		}
 
 		CpuResult PrepareSessionOnCPUThread(const u64 generation)
@@ -944,6 +943,14 @@ namespace OmegaGdbServer
 			Console.Error("[OmegaGdbServer] Refusing to start a duplicate endpoint.");
 			return false;
 		}
+		// A held slot means a previous session left a CPU-thread closure unaccounted
+		// for. Starting anyway would either deadlock every request of the new
+		// session or let that closure run against it, so fail closed instead.
+		if (s_cpu_call_slot.Active() != 0)
+		{
+			Console.Error("[OmegaGdbServer] Refusing to start: a previous session's CPU-thread call is unaccounted for.");
+			return false;
+		}
 
 		s_stop.store(false, std::memory_order_release);
 		s_generation.fetch_add(1, std::memory_order_acq_rel);
@@ -1003,6 +1010,16 @@ namespace OmegaGdbServer
 		if (s_thread.joinable())
 			s_thread.join();
 
+		// The socket thread is the only acquirer of the CPU-call slot and it
+		// resolves every call it starts before returning, so the slot has to be
+		// idle now. Shutdown() deliberately does not clear it: it does not own the
+		// slot, and forcing it to zero would hand a still-queued closure's claim to
+		// the next session. Leaving a leak visible makes StartForVm() fail closed.
+		const bool cpu_call_slot_idle = (s_cpu_call_slot.Active() == 0);
+		if (!cpu_call_slot_idle)
+			Console.Error("[OmegaGdbServer] A CPU-thread call is still outstanding after the socket thread exited.");
+		pxAssertMsg(cpu_call_slot_idle, "Omega GDB CPU-call slot is idle once the socket thread has joined");
+
 #ifdef _WIN32
 		if (s_winsock_started)
 		{
@@ -1011,7 +1028,6 @@ namespace OmegaGdbServer
 		}
 #endif
 		s_stop.store(true, std::memory_order_release);
-		s_pending_cpu_call.store(0, std::memory_order_release);
 	}
 
 	void OnVmStateChanged(const VMState, const VMState new_state)

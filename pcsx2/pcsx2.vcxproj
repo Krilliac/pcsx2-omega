@@ -892,6 +892,7 @@
     <ClInclude Include="Vif_HashBucket.h" />
     <ClInclude Include="VMManager.h" />
     <ClInclude Include="OmegaFrontendTrace.h" />
+	<ClInclude Include="OmegaGdbCall.h" />
 	<ClInclude Include="OmegaGdbRSP.h" />
 	<ClInclude Include="OmegaGdbServer.h" />
     <ClInclude Include="OmegaVumReadTrace.h" />

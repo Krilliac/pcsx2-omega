@@ -2076,6 +2076,9 @@
     <ClInclude Include="OmegaFrontendTrace.h">
       <Filter>System</Filter>
     </ClInclude>
+	<ClInclude Include="OmegaGdbCall.h">
+	  <Filter>System</Filter>
+	</ClInclude>
 	<ClInclude Include="OmegaGdbRSP.h">
 	  <Filter>System</Filter>
 	</ClInclude>
