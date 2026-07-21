@@ -95,6 +95,7 @@ set(pcsx2Sources
 	OmegaFrontendTrace.cpp
 	OmegaGdbRSP.cpp
 	OmegaGdbServer.cpp
+	OmegaSceneTraceModel.cpp
 	OmegaVumReadTrace.cpp
 	Patch.cpp
 	Pcsx2Config.cpp
@@ -182,6 +183,7 @@ set(pcsx2Headers
 	OmegaGdbLink.h
 	OmegaGdbRSP.h
 	OmegaGdbServer.h
+	OmegaSceneTraceModel.h
 	OmegaVumReadTrace.h
 	Patch.h
 	PerformanceMetrics.h
