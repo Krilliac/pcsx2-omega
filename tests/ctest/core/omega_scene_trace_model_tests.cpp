@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -18,16 +19,20 @@ namespace
 		return {0, ordinal};
 	}
 
-	PrimitiveSample GeneratedPrimitive(const PrimitiveKind kind, const std::uint32_t vertex_kicks,
-		const std::uint32_t completed_primitives, const std::uint32_t index_count = 0,
-		const std::uint32_t newly_unique_referenced_vertices = 0)
+	PrimitiveSample GeneratedPrimitive(const PrimitiveKind kind,
+		const std::uint32_t completed_primitives, const std::uint32_t index_count,
+		const std::uint32_t newly_unique_referenced_vertices, const RecordId contributor = {})
 	{
 		PrimitiveSample sample;
 		sample.kind = kind;
-		sample.vertex_kicks = vertex_kicks;
 		sample.completed_primitives = completed_primitives;
 		sample.index_count = index_count;
 		sample.newly_unique_referenced_vertices = newly_unique_referenced_vertices;
+		for (std::size_t index = 0;
+			index < std::min<std::size_t>(index_count, sample.contributor_tags.size()); index++)
+		{
+			sample.contributor_tags[index] = contributor;
+		}
 		return sample;
 	}
 
@@ -333,7 +338,7 @@ namespace
 		EXPECT_EQ(fixture.model.GetUsage().vif_destination_extents, 1u);
 
 		VifMetadata invalid = metadata;
-		invalid.cycle_class = VifCycleClass::Fill;
+		invalid.cycle_class = static_cast<VifCycleClass>(0xff);
 		EXPECT_EQ(fixture.model.ObserveVifMetadata(frame, fixture.records[0], invalid).error,
 			Error::InvalidArgument);
 		EXPECT_EQ(fixture.model.VifRows().size(), 1u);
@@ -350,6 +355,27 @@ namespace
 		EXPECT_EQ(capacity.error, Error::CapacityExceeded);
 		EXPECT_EQ(capacity.capacity, Capacity::VifRows);
 		EXPECT_EQ(fixture.model.VifRows().size(), 1u);
+	}
+
+	TEST(OmegaSceneTraceModel, VifRawZeroCyclesPreserveObservedExecutionClass)
+	{
+		GeneratedFixture fixture;
+		fixture.Configure();
+		fixture.Arm();
+		const FrameId frame = fixture.AddFrame();
+		const auto destination = fixture.model.InternVifDestinationExtent(GeneratedKey(450));
+		ASSERT_TRUE(destination.Ok());
+
+		VifMetadata metadata = GeneratedVifMetadata(destination.value);
+		metadata.cycle_cl = 0;
+		metadata.cycle_wl = 1;
+		metadata.cycle_class = VifCycleClass::Fill;
+		ASSERT_TRUE(fixture.model.ObserveVifMetadata(frame, fixture.records[0], metadata).Ok());
+
+		metadata.cycle_wl = 0;
+		metadata.cycle_class = VifCycleClass::Fill;
+		ASSERT_TRUE(fixture.model.ObserveVifMetadata(frame, fixture.records[0], metadata).Ok());
+		EXPECT_EQ(fixture.model.VifRows().size(), 2u);
 	}
 
 	TEST(OmegaSceneTraceModel, CameraSamplesAreFiniteCanonicalAndConflictSafe)
@@ -389,15 +415,15 @@ namespace
 
 		ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[0]).Ok());
 		ASSERT_TRUE(fixture.model.AccumulatePrimitive(
-									 GeneratedPrimitive(PrimitiveKind::Triangle, 3, 1, 3, 3))
+									 GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[0]))
 						.Ok());
 		ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
 		ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[1]).Ok());
 		ASSERT_TRUE(fixture.model.AccumulatePrimitive(
-									 GeneratedPrimitive(PrimitiveKind::Triangle, 3, 1, 3, 3))
+									 GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[1]))
 						.Ok());
 		ASSERT_TRUE(fixture.model.AccumulatePrimitive(
-									 GeneratedPrimitive(PrimitiveKind::Line, 2, 1, 2, 2))
+									 GeneratedPrimitive(PrimitiveKind::Line, 1, 2, 2, fixture.records[1]))
 						.Ok());
 		const Result<DrawId> draw =
 			fixture.model.FinalizeGsDraw(state.value, DrawDisposition::Submitted);
@@ -410,7 +436,6 @@ namespace
 		EXPECT_EQ(summary.frame, frame);
 		EXPECT_EQ(summary.state, state.value);
 		EXPECT_EQ(summary.disposition, DrawDisposition::Submitted);
-		EXPECT_EQ(summary.vertex_kicks, 8u);
 		EXPECT_EQ(summary.index_count, 8u);
 		EXPECT_EQ(summary.unique_referenced_vertex_count, 8u);
 		EXPECT_EQ(summary.primitive_counts[static_cast<std::size_t>(PrimitiveKind::Triangle)], 2u);
@@ -421,6 +446,92 @@ namespace
 		EXPECT_EQ(fixture.model.Edges()[0].draw, draw.value);
 		EXPECT_EQ(fixture.model.Edges()[1].draw, draw.value);
 		EXPECT_EQ(fixture.model.GetUsage().tagged_packets, 2u);
+	}
+
+	TEST(OmegaSceneTraceModel, PacketSplitPrimitivePreservesEveryIndexContributor)
+	{
+		GeneratedFixture fixture;
+		fixture.Configure(2);
+		fixture.Arm();
+		const FrameId frame = fixture.AddFrame();
+		const Result<GsStateId> state = fixture.model.InternGsStateKey(GeneratedKey(550));
+		ASSERT_TRUE(state.Ok());
+
+		// The first packet accepts vertices but does not complete the triangle.
+		ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[0]).Ok());
+		ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
+		ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[1]).Ok());
+		PrimitiveSample split =
+			GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[1]);
+		split.contributor_tags = {
+			fixture.records[0], fixture.records[0], fixture.records[1]};
+		ASSERT_TRUE(fixture.model.AccumulatePrimitive(split).Ok());
+		const Result<DrawId> draw =
+			fixture.model.FinalizeGsDraw(state.value, DrawDisposition::Submitted);
+		ASSERT_TRUE(draw.Ok());
+		ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
+
+		ASSERT_EQ(fixture.model.Edges().size(), 2u);
+		EXPECT_EQ(fixture.model.Edges()[0].record, fixture.records[0]);
+		EXPECT_EQ(fixture.model.Edges()[1].record, fixture.records[1]);
+		EXPECT_EQ(fixture.model.Edges()[0].draw, draw.value);
+		EXPECT_EQ(fixture.model.Edges()[1].draw, draw.value);
+	}
+
+	TEST(OmegaSceneTraceModel, UntaggedCompletionRetainsPriorTaggedIndexContributor)
+	{
+		GeneratedFixture fixture;
+		fixture.Configure();
+		fixture.Arm();
+		const FrameId frame = fixture.AddFrame();
+		const Result<GsStateId> state = fixture.model.InternGsStateKey(GeneratedKey(575));
+		ASSERT_TRUE(state.Ok());
+
+		ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[0]).Ok());
+		ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
+		ASSERT_TRUE(fixture.model.BeginUntaggedGsSubmission(frame).Ok());
+		PrimitiveSample split = GeneratedPrimitive(PrimitiveKind::Line, 1, 2, 2);
+		split.contributor_tags[0] = fixture.records[0];
+		ASSERT_TRUE(fixture.model.AccumulatePrimitive(split).Ok());
+		const Result<DrawId> draw =
+			fixture.model.FinalizeGsDraw(state.value, DrawDisposition::Submitted);
+		ASSERT_TRUE(draw.Ok());
+		ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
+
+		ASSERT_EQ(fixture.model.Edges().size(), 1u);
+		EXPECT_EQ(fixture.model.Edges()[0].record, fixture.records[0]);
+		EXPECT_EQ(fixture.model.Edges()[0].draw, draw.value);
+	}
+
+	TEST(OmegaSceneTraceModel, ContributorTagsAreValidatedBeforePendingStateMutation)
+	{
+		GeneratedFixture fixture;
+		fixture.Configure(2);
+		fixture.Arm();
+		const FrameId frame = fixture.AddFrame();
+		const Result<GsStateId> state = fixture.model.InternGsStateKey(GeneratedKey(590));
+		ASSERT_TRUE(state.Ok());
+		ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[0]).Ok());
+
+		PrimitiveSample unknown =
+			GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[0]);
+		unknown.contributor_tags[1] = RecordId{99};
+		EXPECT_EQ(fixture.model.AccumulatePrimitive(unknown).error, Error::InvalidId);
+
+		PrimitiveSample trailing =
+			GeneratedPrimitive(PrimitiveKind::Line, 1, 2, 2, fixture.records[0]);
+		trailing.contributor_tags[2] = fixture.records[1];
+		EXPECT_EQ(fixture.model.AccumulatePrimitive(trailing).error, Error::InvalidArgument);
+
+		PrimitiveSample stale =
+			GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[1]);
+		EXPECT_EQ(fixture.model.AccumulatePrimitive(stale).error, Error::Conflict);
+		EXPECT_TRUE(fixture.model.Draws().empty());
+		EXPECT_TRUE(fixture.model.Edges().empty());
+		EXPECT_EQ(fixture.model.FinalizeGsDraw(state.value, DrawDisposition::Submitted)
+					  .status.error,
+			Error::NoPendingDraw);
+		ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
 	}
 
 	TEST(OmegaSceneTraceModel, RepeatedTagsCreateOnlyOneMembershipEdgePerDraw)
@@ -436,7 +547,7 @@ namespace
 		{
 			ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[0]).Ok());
 			ASSERT_TRUE(fixture.model.AccumulatePrimitive(
-										 GeneratedPrimitive(PrimitiveKind::Sprite, 2, 1, 2, 2))
+										 GeneratedPrimitive(PrimitiveKind::Sprite, 1, 2, 2, fixture.records[0]))
 							.Ok());
 			ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
 		}
@@ -444,7 +555,6 @@ namespace
 									 state.value, DrawDisposition::Submitted)
 						.Ok());
 		EXPECT_EQ(fixture.model.Edges().size(), 1u);
-		EXPECT_EQ(fixture.model.Draws()[0].vertex_kicks, 4u);
 	}
 
 	TEST(OmegaSceneTraceModel, PrimitiveExtremaMergeCanonicallyAndRejectCoordinateConflicts)
@@ -457,7 +567,8 @@ namespace
 		ASSERT_TRUE(state.Ok());
 		ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[0]).Ok());
 
-		PrimitiveSample first = GeneratedPrimitive(PrimitiveKind::Triangle, 3, 1, 3, 3);
+		PrimitiveSample first =
+			GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[0]);
 		first.extrema.x = {true, -0.0, 5.0};
 		first.extrema.y = {true, 2.0, 4.0};
 		first.extrema.depth = {true, 0.0, 10.0};
@@ -466,7 +577,8 @@ namespace
 		first.extrema.texture_second = {true, 3.0, 4.0};
 		ASSERT_TRUE(fixture.model.AccumulatePrimitive(first).Ok());
 
-		PrimitiveSample second = GeneratedPrimitive(PrimitiveKind::Triangle, 3, 1, 3, 2);
+		PrimitiveSample second =
+			GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 2, fixture.records[0]);
 		second.extrema.x = {true, -2.0, 2.0};
 		second.extrema.y = {true, -0.0, 8.0};
 		second.extrema.texture_kind = TextureCoordinateKind::UV;
@@ -474,14 +586,16 @@ namespace
 		second.extrema.texture_second = {true, 2.0, 7.0};
 		ASSERT_TRUE(fixture.model.AccumulatePrimitive(second).Ok());
 
-		PrimitiveSample conflict = GeneratedPrimitive(PrimitiveKind::Triangle, 30, 10, 30, 30);
+		PrimitiveSample conflict =
+			GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[0]);
 		conflict.extrema.texture_kind = TextureCoordinateKind::STQ;
 		conflict.extrema.texture_first = {true, 0.0, 1.0};
 		conflict.extrema.texture_second = {true, 0.0, 1.0};
 		conflict.extrema.texture_q = {true, 1.0, 1.0};
 		EXPECT_EQ(fixture.model.AccumulatePrimitive(conflict).error, Error::Conflict);
 
-		PrimitiveSample non_finite = GeneratedPrimitive(PrimitiveKind::Triangle, 30, 10, 30, 30);
+		PrimitiveSample non_finite =
+			GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[0]);
 		non_finite.extrema.x = {true, 0.0, std::numeric_limits<double>::infinity()};
 		EXPECT_EQ(fixture.model.AccumulatePrimitive(non_finite).error, Error::NonFiniteValue);
 
@@ -491,7 +605,6 @@ namespace
 		ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
 		ASSERT_EQ(fixture.model.Draws().size(), 1u);
 		const DrawSummary& summary = fixture.model.Draws()[0];
-		EXPECT_EQ(summary.vertex_kicks, 6u);
 		EXPECT_EQ(summary.index_count, 6u);
 		EXPECT_EQ(summary.unique_referenced_vertex_count, 5u);
 		EXPECT_EQ(summary.extrema.texture_kind, TextureCoordinateKind::UV);
@@ -525,13 +638,13 @@ namespace
 
 		ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[0]).Ok());
 		ASSERT_TRUE(fixture.model.AccumulatePrimitive(
-									 GeneratedPrimitive(PrimitiveKind::Triangle, 3, 1, 3, 3))
+									 GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[0]))
 						.Ok());
 		ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
 		ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[1]).Ok());
 		const Status edge_capacity =
 			fixture.model.AccumulatePrimitive(
-				GeneratedPrimitive(PrimitiveKind::Triangle, 300, 100, 300, 300));
+				GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[1]));
 		EXPECT_EQ(edge_capacity.error, Error::CapacityExceeded);
 		EXPECT_EQ(edge_capacity.capacity, Capacity::Edges);
 		ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
@@ -540,7 +653,6 @@ namespace
 									 state.value, DrawDisposition::Submitted)
 						.Ok());
 		ASSERT_EQ(fixture.model.Draws().size(), 1u);
-		EXPECT_EQ(fixture.model.Draws()[0].vertex_kicks, 3u);
 		EXPECT_EQ(fixture.model.Draws()[0]
 					  .primitive_counts[static_cast<std::size_t>(PrimitiveKind::Triangle)],
 			1u);
@@ -550,7 +662,7 @@ namespace
 		ASSERT_TRUE(fixture.model.BeginUntaggedGsSubmission(frame).Ok());
 		const Status draw_capacity =
 			fixture.model.AccumulatePrimitive(
-				GeneratedPrimitive(PrimitiveKind::Point, 1, 1, 1, 1));
+				GeneratedPrimitive(PrimitiveKind::Point, 1, 1, 1));
 		EXPECT_EQ(draw_capacity.error, Error::CapacityExceeded);
 		EXPECT_EQ(draw_capacity.capacity, Capacity::Draws);
 		EXPECT_EQ(fixture.model.FinalizeGsDraw(
@@ -570,7 +682,7 @@ namespace
 		ASSERT_TRUE(state.Ok());
 		ASSERT_TRUE(fixture.model.BeginGsSubmission(frame, fixture.records[0]).Ok());
 		ASSERT_TRUE(fixture.model.AccumulatePrimitive(
-									 GeneratedPrimitive(PrimitiveKind::Sprite, 2, 1, 2, 2))
+									 GeneratedPrimitive(PrimitiveKind::Sprite, 1, 2, 2, fixture.records[0]))
 						.Ok());
 
 		ASSERT_TRUE(fixture.model.CloseCpu().Ok());
@@ -599,7 +711,7 @@ namespace
 
 		ASSERT_TRUE(fixture.model.BeginGsSubmission(first_frame, fixture.records[0]).Ok());
 		ASSERT_TRUE(fixture.model.AccumulatePrimitive(
-									 GeneratedPrimitive(PrimitiveKind::Triangle, 3, 1, 3, 3))
+									 GeneratedPrimitive(PrimitiveKind::Triangle, 1, 3, 3, fixture.records[0]))
 						.Ok());
 		ASSERT_TRUE(fixture.model.EndGsSubmission().Ok());
 		EXPECT_EQ(fixture.model.BeginGsSubmission(second_frame, fixture.records[0]).error,

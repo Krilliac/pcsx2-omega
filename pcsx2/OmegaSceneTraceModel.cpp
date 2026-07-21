@@ -85,11 +85,10 @@ namespace OmegaSceneTraceModel
 			       disposition == DrawDisposition::SkippedByGsState;
 		}
 
-		VifCycleClass ClassifyVifCycle(const std::uint16_t cl, const std::uint16_t wl)
+		bool IsKnownVifCycleClass(const VifCycleClass cycle_class)
 		{
-			if (cl == wl)
-				return VifCycleClass::Contiguous;
-			return wl > cl ? VifCycleClass::Fill : VifCycleClass::Skip;
+			return cycle_class == VifCycleClass::Contiguous || cycle_class == VifCycleClass::Fill ||
+				cycle_class == VifCycleClass::Skip;
 		}
 
 		Status NormalizeRange(OptionalRange* const range)
@@ -191,35 +190,22 @@ namespace OmegaSceneTraceModel
 
 	struct Model::Impl
 	{
-		struct SpanEntry
+		struct PrivateEntry
 		{
+			explicit PrivateEntry(const PrivateKey& source_key)
+				: key(source_key)
+			{
+			}
+
 			PrivateKey key;
 		};
 
-		struct EeSiteEntry
-		{
-			PrivateKey key;
-		};
-
-		struct RecordEntry
-		{
-			PrivateKey key;
-		};
-
-		struct CameraComponentEntry
-		{
-			PrivateKey key;
-		};
-
-		struct VifDestinationExtentEntry
-		{
-			PrivateKey key;
-		};
-
-		struct GsStateEntry
-		{
-			PrivateKey key;
-		};
+		using SpanEntry = PrivateEntry;
+		using EeSiteEntry = PrivateEntry;
+		using RecordEntry = PrivateEntry;
+		using CameraComponentEntry = PrivateEntry;
+		using VifDestinationExtentEntry = PrivateEntry;
+		using GsStateEntry = PrivateEntry;
 
 		using InlKey = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>;
 		using VifKey = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t,
@@ -230,6 +216,34 @@ namespace OmegaSceneTraceModel
 		explicit Impl(Limits requested_limits)
 			: limits(std::move(requested_limits))
 		{
+			// Private identities never outgrow these configured ceilings. Reserving
+			// once prevents reallocations from abandoning unwiped copies in released
+			// heap blocks before the destructor can perform its best-effort wipe.
+			private_spans.reserve(limits.spans);
+			private_ee_sites.reserve(limits.ee_sites);
+			private_records.reserve(limits.records);
+			private_camera_components.reserve(limits.camera_components);
+			private_vif_destination_extents.reserve(limits.vif_rows);
+			private_gs_state_keys.reserve(limits.gs_state_keys);
+		}
+
+		~Impl()
+		{
+			const auto wipe_private_entries = [](auto& entries) {
+				for (auto& entry : entries)
+				{
+					volatile unsigned char* bytes =
+						reinterpret_cast<volatile unsigned char*>(&entry.key);
+					for (std::size_t index = 0; index < sizeof(entry.key); index++)
+						bytes[index] = 0;
+				}
+			};
+			wipe_private_entries(private_spans);
+			wipe_private_entries(private_ee_sites);
+			wipe_private_entries(private_records);
+			wipe_private_entries(private_camera_components);
+			wipe_private_entries(private_vif_destination_extents);
+			wipe_private_entries(private_gs_state_keys);
 		}
 
 		bool GsLaneOpen() const
@@ -244,7 +258,6 @@ namespace OmegaSceneTraceModel
 			submission_tag = {};
 			pending_draw = false;
 			pending_frame = {};
-			pending_vertex_kicks = 0;
 			pending_index_count = 0;
 			pending_unique_referenced_vertices = 0;
 			pending_primitive_counts.fill(0);
@@ -286,7 +299,6 @@ namespace OmegaSceneTraceModel
 
 		bool pending_draw = false;
 		FrameId pending_frame;
-		std::uint64_t pending_vertex_kicks = 0;
 		std::uint64_t pending_index_count = 0;
 		std::uint64_t pending_unique_referenced_vertices = 0;
 		std::array<std::uint64_t, PRIMITIVE_KIND_COUNT> pending_primitive_counts{};
@@ -331,7 +343,7 @@ namespace OmegaSceneTraceModel
 		};
 	}
 
-	Result<SpanId> Model::InternSpan(const PrivateKey key)
+	Result<SpanId> Model::InternSpan(const PrivateKey& key)
 	{
 		if (m_impl->phase != Phase::Configuring)
 			return ErrorResult<SpanId>(Error::InvalidPhase);
@@ -348,13 +360,13 @@ namespace OmegaSceneTraceModel
 			return {capacity, {}};
 
 		const SpanId id{static_cast<std::uint32_t>(m_impl->spans.size() + 1)};
-		m_impl->private_spans.push_back({key});
+		m_impl->private_spans.emplace_back(key);
 		m_impl->spans.push_back({id});
 		return OkResult(id);
 	}
 
 	Result<EeSiteId> Model::InternEeSite(
-		const SpanId span, const PrivateKey key, const std::uint32_t access_width_bytes)
+		const SpanId span, const PrivateKey& key, const std::uint32_t access_width_bytes)
 	{
 		if (m_impl->phase != Phase::Configuring)
 			return ErrorResult<EeSiteId>(Error::InvalidPhase);
@@ -379,13 +391,13 @@ namespace OmegaSceneTraceModel
 			return {capacity, {}};
 
 		const EeSiteId id{static_cast<std::uint32_t>(m_impl->ee_sites.size() + 1)};
-		m_impl->private_ee_sites.push_back({key});
+		m_impl->private_ee_sites.emplace_back(key);
 		m_impl->ee_sites.push_back({id, span, access_width_bytes});
 		return OkResult(id);
 	}
 
 	Result<RecordId> Model::InternRecord(
-		const SpanId span, const PrivateKey key, const std::uint32_t byte_size)
+		const SpanId span, const PrivateKey& key, const std::uint32_t byte_size)
 	{
 		if (m_impl->phase != Phase::Configuring && m_impl->phase != Phase::Capturing)
 			return ErrorResult<RecordId>(Error::InvalidPhase);
@@ -410,12 +422,12 @@ namespace OmegaSceneTraceModel
 			return {capacity, {}};
 
 		const RecordId id{static_cast<std::uint32_t>(m_impl->records.size() + 1)};
-		m_impl->private_records.push_back({key});
+		m_impl->private_records.emplace_back(key);
 		m_impl->records.push_back({id, span, byte_size});
 		return OkResult(id);
 	}
 
-	Result<CameraComponentId> Model::InternCameraComponent(const PrivateKey key)
+	Result<CameraComponentId> Model::InternCameraComponent(const PrivateKey& key)
 	{
 		if (m_impl->phase != Phase::Configuring)
 			return ErrorResult<CameraComponentId>(Error::InvalidPhase);
@@ -432,7 +444,7 @@ namespace OmegaSceneTraceModel
 			return {capacity, {}};
 
 		const CameraComponentId id{static_cast<std::uint32_t>(m_impl->camera_components.size() + 1)};
-		m_impl->private_camera_components.push_back({key});
+		m_impl->private_camera_components.emplace_back(key);
 		m_impl->camera_components.push_back({id});
 		return OkResult(id);
 	}
@@ -543,7 +555,7 @@ namespace OmegaSceneTraceModel
 		return OkStatus();
 	}
 
-	Result<VifDestinationExtentId> Model::InternVifDestinationExtent(const PrivateKey key)
+	Result<VifDestinationExtentId> Model::InternVifDestinationExtent(const PrivateKey& key)
 	{
 		if (m_impl->phase != Phase::Capturing)
 			return ErrorResult<VifDestinationExtentId>(Error::InvalidPhase);
@@ -564,7 +576,7 @@ namespace OmegaSceneTraceModel
 
 		const VifDestinationExtentId id{
 			static_cast<std::uint32_t>(m_impl->vif_destination_extents.size() + 1)};
-		m_impl->private_vif_destination_extents.push_back({key});
+		m_impl->private_vif_destination_extents.emplace_back(key);
 		m_impl->vif_destination_extents.push_back({id});
 		return OkResult(id);
 	}
@@ -579,8 +591,8 @@ namespace OmegaSceneTraceModel
 			return ErrorStatus(Error::InvalidId);
 		if (metadata.source_word_count == 0 || metadata.remaining_output_element_count_before == 0 ||
 			metadata.buffered_prefix_bytes > 15 || !IsKnownVifMode(metadata.mode) ||
-			metadata.cycle_cl == 0 || metadata.cycle_cl > 256 || metadata.cycle_wl == 0 ||
-			metadata.cycle_wl > 256 || metadata.cycle_class != ClassifyVifCycle(metadata.cycle_cl, metadata.cycle_wl) ||
+			metadata.cycle_cl > 256 || metadata.cycle_wl > 256 ||
+			!IsKnownVifCycleClass(metadata.cycle_class) ||
 			metadata.components_per_element == 0 || metadata.components_per_element > 4 ||
 			!IsSupportedVifComponentWidth(metadata.bits_per_component) ||
 			(metadata.bits_per_component == 5 && metadata.components_per_element != 4))
@@ -651,7 +663,7 @@ namespace OmegaSceneTraceModel
 		return OkStatus();
 	}
 
-	Result<GsStateId> Model::InternGsStateKey(const PrivateKey key)
+	Result<GsStateId> Model::InternGsStateKey(const PrivateKey& key)
 	{
 		if (!m_impl->GsLaneOpen())
 			return ErrorResult<GsStateId>(Error::InvalidPhase);
@@ -668,7 +680,7 @@ namespace OmegaSceneTraceModel
 			return {capacity, {}};
 
 		const GsStateId id{static_cast<std::uint32_t>(m_impl->gs_state_keys.size() + 1)};
-		m_impl->private_gs_state_keys.push_back({key});
+		m_impl->private_gs_state_keys.emplace_back(key);
 		m_impl->gs_state_keys.push_back({id});
 		return OkResult(id);
 	}
@@ -717,10 +729,48 @@ namespace OmegaSceneTraceModel
 		if (!m_impl->submission_open)
 			return ErrorStatus(Error::NoSubmissionOpen);
 		const std::size_t kind_index = static_cast<std::size_t>(sample.kind);
-		if (kind_index >= PRIMITIVE_KIND_COUNT ||
-			(sample.vertex_kicks == 0 && sample.completed_primitives == 0 && sample.index_count == 0 &&
-				sample.newly_unique_referenced_vertices == 0))
+		if (kind_index >= PRIMITIVE_KIND_COUNT || sample.completed_primitives != 1 ||
+			sample.index_count == 0 || sample.index_count > sample.contributor_tags.size() ||
+			sample.newly_unique_referenced_vertices > sample.index_count)
+		{
 			return ErrorStatus(Error::InvalidArgument);
+		}
+
+		std::array<RecordId, MAX_PRIMITIVE_INDEX_COUNT> contributors_to_add{};
+		std::size_t contributor_count = 0;
+		bool contains_submission_tag = false;
+		for (std::size_t index = 0; index < sample.contributor_tags.size(); index++)
+		{
+			const RecordId contributor = sample.contributor_tags[index];
+			if (index >= sample.index_count)
+			{
+				if (contributor.IsValid())
+					return ErrorStatus(Error::InvalidArgument);
+				continue;
+			}
+			if (!contributor.IsValid())
+			{
+				contains_submission_tag = contains_submission_tag || !m_impl->submission_tag.IsValid();
+				continue;
+			}
+			if (!IsKnownId(contributor, m_impl->records.size()))
+				return ErrorStatus(Error::InvalidId);
+			contains_submission_tag = contains_submission_tag || contributor == m_impl->submission_tag;
+
+			const bool already_pending =
+				std::find(m_impl->pending_contributors.begin(), m_impl->pending_contributors.end(),
+					contributor) != m_impl->pending_contributors.end();
+			const bool already_added = std::find(contributors_to_add.begin(),
+				contributors_to_add.begin() + contributor_count, contributor) !=
+				contributors_to_add.begin() + contributor_count;
+			if (!already_pending && !already_added)
+				contributors_to_add[contributor_count++] = contributor;
+		}
+		// Every completion consumes at least the vertex accepted by the active
+		// packet. Requiring that tag (or an untagged entry) prevents a caller from
+		// silently attributing the primitive only to stale buffer vertices.
+		if (!contains_submission_tag)
+			return ErrorStatus(Error::Conflict);
 		if (m_impl->pending_draw && m_impl->pending_frame != m_impl->submission_frame)
 			return ErrorStatus(Error::Conflict);
 		if (!m_impl->pending_draw && m_impl->draws.size() >= m_impl->limits.draws)
@@ -737,12 +787,10 @@ namespace OmegaSceneTraceModel
 			return ErrorStatus(Error::Conflict);
 		}
 
-		std::uint64_t new_vertex_kicks = 0;
 		std::uint64_t new_index_count = 0;
 		std::uint64_t new_unique_referenced_vertices = 0;
 		std::uint64_t new_primitive_count = 0;
-		if (!CheckedAdd(m_impl->pending_vertex_kicks, sample.vertex_kicks, &new_vertex_kicks) ||
-			!CheckedAdd(m_impl->pending_index_count, sample.index_count, &new_index_count) ||
+		if (!CheckedAdd(m_impl->pending_index_count, sample.index_count, &new_index_count) ||
 			!CheckedAdd(m_impl->pending_unique_referenced_vertices,
 				sample.newly_unique_referenced_vertices, &new_unique_referenced_vertices) ||
 			!CheckedAdd(m_impl->pending_primitive_counts[kind_index], sample.completed_primitives,
@@ -751,11 +799,10 @@ namespace OmegaSceneTraceModel
 			return ErrorStatus(Error::ArithmeticOverflow);
 		}
 
-		const bool add_contributor = m_impl->submission_tag.IsValid() &&
-		                             std::find(m_impl->pending_contributors.begin(), m_impl->pending_contributors.end(),
-										 m_impl->submission_tag) == m_impl->pending_contributors.end();
-		if (add_contributor &&
-			m_impl->edges.size() + m_impl->pending_contributors.size() >= m_impl->limits.edges)
+		if (m_impl->edges.size() > m_impl->limits.edges ||
+			m_impl->pending_contributors.size() > m_impl->limits.edges - m_impl->edges.size() ||
+			contributor_count > m_impl->limits.edges - m_impl->edges.size() -
+				m_impl->pending_contributors.size())
 		{
 			return ErrorStatus(Error::CapacityExceeded, Capacity::Edges);
 		}
@@ -765,13 +812,12 @@ namespace OmegaSceneTraceModel
 			m_impl->pending_draw = true;
 			m_impl->pending_frame = m_impl->submission_frame;
 		}
-		m_impl->pending_vertex_kicks = new_vertex_kicks;
 		m_impl->pending_index_count = new_index_count;
 		m_impl->pending_unique_referenced_vertices = new_unique_referenced_vertices;
 		m_impl->pending_primitive_counts[kind_index] = new_primitive_count;
 		MergeExtrema(&m_impl->pending_extrema, normalized_extrema);
-		if (add_contributor)
-			m_impl->pending_contributors.push_back(m_impl->submission_tag);
+		m_impl->pending_contributors.insert(m_impl->pending_contributors.end(),
+			contributors_to_add.begin(), contributors_to_add.begin() + contributor_count);
 		return OkStatus();
 	}
 
@@ -793,7 +839,7 @@ namespace OmegaSceneTraceModel
 
 		const DrawId id{static_cast<std::uint32_t>(m_impl->draws.size() + 1)};
 		m_impl->draws.push_back({id, m_impl->pending_frame, state, disposition,
-			m_impl->pending_vertex_kicks, m_impl->pending_index_count,
+			m_impl->pending_index_count,
 			m_impl->pending_unique_referenced_vertices, m_impl->pending_primitive_counts,
 			m_impl->pending_extrema});
 		for (const RecordId contributor : m_impl->pending_contributors)
@@ -801,7 +847,6 @@ namespace OmegaSceneTraceModel
 
 		m_impl->pending_draw = false;
 		m_impl->pending_frame = {};
-		m_impl->pending_vertex_kicks = 0;
 		m_impl->pending_index_count = 0;
 		m_impl->pending_unique_referenced_vertices = 0;
 		m_impl->pending_primitive_counts.fill(0);

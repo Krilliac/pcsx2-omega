@@ -184,6 +184,8 @@ namespace OmegaSceneTraceModel
 
 	struct GsStateDescriptor
 	{
+		// Dense class for a service-selected renderer-neutral state tuple. It is
+		// deliberately not a claim of complete GS state equivalence.
 		GsStateId id;
 	};
 
@@ -208,6 +210,8 @@ namespace OmegaSceneTraceModel
 
 	enum class VifCycleClass : std::uint8_t
 	{
+		// Producer-observed execution class. Raw CL/WL zero encodings are
+		// retained, so this is not recomputed from normalized numeric values.
 		Contiguous,
 		Fill,
 		Skip,
@@ -223,8 +227,8 @@ namespace OmegaSceneTraceModel
 		std::uint32_t buffered_prefix_bytes = 0;
 		VifDestinationExtentId destination_extent;
 		VifMode mode = VifMode::Normal;
-		std::uint16_t cycle_cl = 1;
-		std::uint16_t cycle_wl = 1;
+		std::uint16_t cycle_cl = 1; // raw encoded value; zero is valid
+		std::uint16_t cycle_wl = 1; // raw encoded value; zero is valid
 		VifCycleClass cycle_class = VifCycleClass::Contiguous;
 		std::uint8_t components_per_element = 0;
 		std::uint8_t bits_per_component = 0;
@@ -262,6 +266,7 @@ namespace OmegaSceneTraceModel
 	};
 
 	inline constexpr std::size_t PRIMITIVE_KIND_COUNT = static_cast<std::size_t>(PrimitiveKind::Count);
+	inline constexpr std::size_t MAX_PRIMITIVE_INDEX_COUNT = 3;
 
 	struct OptionalRange
 	{
@@ -289,16 +294,21 @@ namespace OmegaSceneTraceModel
 	};
 
 	// The service supplies only derived counts and extrema, never vertex, index,
-	// register, or packet payloads. newly_unique_referenced_vertices is a delta:
-	// the service must count only references not already represented in the
-	// pending draw so the finalized total remains globally unique.
+	// register, or packet payloads. Each sample describes exactly one completed
+	// GS primitive, whose referenced indices are bounded by the native GS topology.
+	// contributor_tags carries the anonymous record tag retained when each
+	// referenced vertex was accepted; an invalid ID denotes an untagged vertex.
+	// This preserves contributors when a primitive begins in one packet and is
+	// completed in another. newly_unique_referenced_vertices is a delta: the
+	// service must count only references not already represented in the pending
+	// draw so the finalized total remains globally unique.
 	struct PrimitiveSample
 	{
 		PrimitiveKind kind = PrimitiveKind::Point;
-		std::uint32_t vertex_kicks = 0;
 		std::uint32_t completed_primitives = 0;
 		std::uint32_t index_count = 0;
 		std::uint32_t newly_unique_referenced_vertices = 0;
+		std::array<RecordId, MAX_PRIMITIVE_INDEX_COUNT> contributor_tags{};
 		DerivedExtrema extrema;
 	};
 
@@ -314,7 +324,6 @@ namespace OmegaSceneTraceModel
 		FrameId frame;
 		GsStateId state;
 		DrawDisposition disposition = DrawDisposition::Submitted;
-		std::uint64_t vertex_kicks = 0;
 		std::uint64_t index_count = 0;
 		std::uint64_t unique_referenced_vertex_count = 0;
 		std::array<std::uint64_t, PRIMITIVE_KIND_COUNT> primitive_counts{};
@@ -349,10 +358,11 @@ namespace OmegaSceneTraceModel
 		// Prepare(). Records may be discovered on the CPU lane while Capturing.
 		// Repeated private keys return the first ID when all accompanying normalized
 		// metadata agrees.
-		Result<SpanId> InternSpan(PrivateKey key);
-		Result<EeSiteId> InternEeSite(SpanId span, PrivateKey key, std::uint32_t access_width_bytes);
-		Result<RecordId> InternRecord(SpanId span, PrivateKey key, std::uint32_t byte_size);
-		Result<CameraComponentId> InternCameraComponent(PrivateKey key);
+		Result<SpanId> InternSpan(const PrivateKey& key);
+		Result<EeSiteId> InternEeSite(
+			SpanId span, const PrivateKey& key, std::uint32_t access_width_bytes);
+		Result<RecordId> InternRecord(SpanId span, const PrivateKey& key, std::uint32_t byte_size);
+		Result<CameraComponentId> InternCameraComponent(const PrivateKey& key);
 
 		Status Prepare();
 		Status Commit();
@@ -363,7 +373,7 @@ namespace OmegaSceneTraceModel
 
 		Result<FrameId> BeginFrame();
 		Status ObserveInl(FrameId frame, EeSiteId site, RecordId record, std::uint32_t record_byte_offset);
-		Result<VifDestinationExtentId> InternVifDestinationExtent(PrivateKey key);
+		Result<VifDestinationExtentId> InternVifDestinationExtent(const PrivateKey& key);
 		Status ObserveVifMetadata(FrameId frame, RecordId record, const VifMetadata& metadata);
 		// Rejects non-finite values, canonicalizes negative zero, treats an exact
 		// duplicate as idempotent, and rejects a conflicting value for the same
@@ -372,7 +382,7 @@ namespace OmegaSceneTraceModel
 
 		// GS state keys may be discovered while Capturing or after CloseCpu(), while
 		// the drained GS lane is completing pending work.
-		Result<GsStateId> InternGsStateKey(PrivateKey key);
+		Result<GsStateId> InternGsStateKey(const PrivateKey& key);
 		Status BeginGsSubmission(FrameId frame, RecordId tag);
 		Status BeginUntaggedGsSubmission(FrameId frame);
 		Status AccumulatePrimitive(const PrimitiveSample& sample);

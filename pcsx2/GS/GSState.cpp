@@ -6,6 +6,7 @@
 #include "GS/GSGL.h"
 #include "GS/GSPerfMon.h"
 #include "GS/GSUtil.h"
+#include "OmegaSceneTrace.h"
 
 #include "common/Console.h"
 #include "common/BitUtils.h"
@@ -13,7 +14,9 @@
 #include "common/StringUtil.h"
 
 #include <algorithm>
+#include <array>
 #include <cfloat>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <iomanip>
@@ -306,6 +309,12 @@ void GSState::ResetDrawBufferIdx()
 				}
 
 				memcpy(m_vertex_buffers[entry_ptr].buff, m_vertex_buffers[i].buff, sizeof(GSVertex) * m_vertex_buffers[i].tail);
+				if (OmegaSceneTrace::IsGsArmed())
+				{
+					for (u32 vertex = 0; vertex < m_vertex_buffers[i].tail; vertex++)
+						OmegaSceneTrace::OnGsVertexCopied(static_cast<u32>(i), vertex,
+							static_cast<u32>(entry_ptr), vertex);
+				}
 
 				m_vertex_buffers[entry_ptr].head = m_vertex_buffers[i].head;
 				m_vertex_buffers[entry_ptr].tail = m_vertex_buffers[i].tail;
@@ -481,7 +490,15 @@ void GSState::PushBuffer()
 		m_vertex->tail = 0;
 
 		if (copy_amt)
+		{
 			memcpy(vtx_buff.buff, &m_vertex_buffers[m_current_buffer_idx].buff[base], sizeof(GSVertex) * copy_amt);
+			if (OmegaSceneTrace::IsGsArmed())
+			{
+				for (u32 vertex = 0; vertex < copy_amt; vertex++)
+					OmegaSceneTrace::OnGsVertexCopied(static_cast<u32>(m_current_buffer_idx), base + vertex,
+						static_cast<u32>(m_used_buffers_idx), vertex);
+			}
+		}
 
 		vtx_buff.head = 0;
 		vtx_buff.next = 0;
@@ -647,7 +664,18 @@ bool GSState::CanBufferNewDraw()
 					vtx_buff.tail = 0;
 
 				if (copy_amt)
-					memcpy(&vtx_buff.buff[vtx_buff.tail], &m_vertex_buffers[m_current_buffer_idx].buff[m_vertex_buffers[m_current_buffer_idx].head], sizeof(GSVertex) * copy_amt);
+				{
+					const u32 destination_base = vtx_buff.tail;
+					const u32 source_base = m_vertex_buffers[m_current_buffer_idx].head;
+					memcpy(&vtx_buff.buff[destination_base],
+						&m_vertex_buffers[m_current_buffer_idx].buff[source_base], sizeof(GSVertex) * copy_amt);
+					if (OmegaSceneTrace::IsGsArmed())
+					{
+						for (u32 vertex = 0; vertex < copy_amt; vertex++)
+							OmegaSceneTrace::OnGsVertexCopied(static_cast<u32>(m_current_buffer_idx),
+								source_base + vertex, static_cast<u32>(i), destination_base + vertex);
+					}
+				}
 
 				vtx_buff.head = vtx_buff.tail;
 				vtx_buff.next = vtx_buff.head;
@@ -2518,6 +2546,7 @@ void GSState::FlushPrim()
 		GSVertex buff[2];
 		GSVertexBuff& vtx_buff = *m_vertex;
 		GSIndexBuff& idx_buff = *m_index;
+		std::array<u32, 2> omega_unused_vertex_indices = {};
 		s_n++;
 
 		const u32 head = vtx_buff.head;
@@ -2536,18 +2565,23 @@ void GSState::FlushPrim()
 				case GS_LINESTRIP:
 				case GS_SPRITE:
 					unused = 1;
+					omega_unused_vertex_indices[0] = tail - 1;
 					buff[0] = vtx_buff.buff[tail - 1];
 					break;
 				case GS_TRIANGLELIST:
 				case GS_TRIANGLESTRIP:
 					unused = std::min<u32>(tail - head, 2);
+					for (u32 vertex = 0; vertex < unused; vertex++)
+						omega_unused_vertex_indices[vertex] = tail - unused + vertex;
 					memcpy(buff, &vtx_buff.buff[tail - unused], sizeof(GSVertex) * 2);
 					break;
 				case GS_TRIANGLEFAN:
+					omega_unused_vertex_indices[0] = head;
 					buff[0] = vtx_buff.buff[head];
 					unused = 1;
 					if (tail - 1 > head)
 					{
+						omega_unused_vertex_indices[1] = tail - 1;
 						buff[1] = vtx_buff.buff[tail - 1];
 						unused = 2;
 					}
@@ -2639,6 +2673,28 @@ void GSState::FlushPrim()
 				DumpTransferImages();
 		}
 
+		if (OmegaSceneTrace::IsGsArmed())
+		{
+			// This selected renderer-neutral state tuple is used only for first-seen
+			// anonymous interning. It is neither a complete GS-state equivalence claim
+			// nor serialized/exposed as a register digest.
+			u64 private_state_key = 14695981039346656037ULL;
+			const auto mix_state = [&private_state_key](const u64 value) {
+				private_state_key ^= value;
+				private_state_key *= 1099511628211ULL;
+			};
+			mix_state(PRIM->U64);
+			mix_state(m_context->TEX0.U64);
+			mix_state(m_context->CLAMP.U64);
+			mix_state(m_context->FRAME.U64);
+			mix_state(m_context->ZBUF.U64);
+			mix_state(m_context->TEST.U64);
+			mix_state(m_context->ALPHA.U64);
+			mix_state(m_env.PABE.U64);
+			mix_state(m_env.COLCLAMP.U64);
+			OmegaSceneTrace::OnGsDraw(!skip_draw, private_state_key);
+		}
+
 		if (!skip_draw)
 			Draw();
 
@@ -2661,6 +2717,12 @@ void GSState::FlushPrim()
 		if (unused > 0)
 		{
 			memcpy(vtx_buff.buff, buff, sizeof(GSVertex) * unused);
+			if (OmegaSceneTrace::IsGsArmed())
+			{
+				for (u32 vertex = 0; vertex < unused; vertex++)
+					OmegaSceneTrace::OnGsVertexCopied(static_cast<u32>(m_current_buffer_idx),
+						omega_unused_vertex_indices[vertex], static_cast<u32>(m_current_buffer_idx), vertex);
+			}
 
 			vtx_buff.tail = unused;
 			vtx_buff.next = next > head ? next - head : 0;
@@ -5874,6 +5936,8 @@ __forceinline void GSState::VertexKick(u32 skip)
 
 	tailptr[0] = new_v0;
 	tailptr[1] = new_v1;
+	if (OmegaSceneTrace::IsGsArmed())
+		OmegaSceneTrace::OnGsVertexAccepted(static_cast<u32>(m_current_buffer_idx), tail);
 
 	// We maintain the X/Y coordinates for the last 4 vertices, as well as the head for triangle fans, so we can compute
 	// the min/max, and cull degenerate triangles, which saves draws in some cases. Why 4? Mod 4 is cheaper than Mod 3.
@@ -6021,6 +6085,13 @@ __forceinline void GSState::VertexKick(u32 skip)
 			{
 				vtx_buff.buff[next + 0] = vtx_buff.buff[head + 0];
 				vtx_buff.buff[next + 1] = vtx_buff.buff[head + 1];
+				if (OmegaSceneTrace::IsGsArmed())
+				{
+					OmegaSceneTrace::OnGsVertexCopied(static_cast<u32>(m_current_buffer_idx), head + 0,
+						static_cast<u32>(m_current_buffer_idx), next + 0);
+					OmegaSceneTrace::OnGsVertexCopied(static_cast<u32>(m_current_buffer_idx), head + 1,
+						static_cast<u32>(m_current_buffer_idx), next + 1);
+				}
 				head = next;
 				vtx_buff.tail = next + 2;
 			}
@@ -6044,6 +6115,12 @@ __forceinline void GSState::VertexKick(u32 skip)
 				vtx_buff.buff[next + 0] = vtx_buff.buff[head + 0];
 				vtx_buff.buff[next + 1] = vtx_buff.buff[head + 1];
 				vtx_buff.buff[next + 2] = vtx_buff.buff[head + 2];
+				if (OmegaSceneTrace::IsGsArmed())
+				{
+					for (u32 vertex = 0; vertex < 3; vertex++)
+						OmegaSceneTrace::OnGsVertexCopied(static_cast<u32>(m_current_buffer_idx), head + vertex,
+							static_cast<u32>(m_current_buffer_idx), next + vertex);
+				}
 				head = next;
 				vtx_buff.tail = next + 3;
 			}
@@ -6076,6 +6153,87 @@ __forceinline void GSState::VertexKick(u32 skip)
 			break;
 		default:
 			ASSUME(0);
+	}
+
+	if (OmegaSceneTrace::IsGsArmed())
+	{
+		OmegaSceneTrace::GsPrimitiveSample sample;
+		sample.private_vertex_buffer_index = static_cast<u32>(m_current_buffer_idx);
+		if constexpr (prim == GS_POINTLIST)
+			sample.kind = OmegaSceneTrace::PrimitiveKind::Point;
+		else if constexpr (prim == GS_LINELIST)
+			sample.kind = OmegaSceneTrace::PrimitiveKind::Line;
+		else if constexpr (prim == GS_LINESTRIP)
+			sample.kind = OmegaSceneTrace::PrimitiveKind::LineStrip;
+		else if constexpr (prim == GS_TRIANGLELIST)
+			sample.kind = OmegaSceneTrace::PrimitiveKind::Triangle;
+		else if constexpr (prim == GS_TRIANGLESTRIP)
+			sample.kind = OmegaSceneTrace::PrimitiveKind::TriangleStrip;
+		else if constexpr (prim == GS_TRIANGLEFAN)
+			sample.kind = OmegaSceneTrace::PrimitiveKind::TriangleFan;
+		else if constexpr (prim == GS_SPRITE)
+			sample.kind = OmegaSceneTrace::PrimitiveKind::Sprite;
+
+		sample.index_count = n;
+		for (u32 index = 0; index < n; index++)
+		{
+			sample.private_referenced_vertices[index] = buff[index];
+			bool first_reference = true;
+			for (u32 previous = 0; previous < index; previous++)
+				first_reference = first_reference && buff[previous] != buff[index];
+			if (first_reference)
+				++sample.unique_referenced_vertex_count;
+
+			const GSVertex& vertex = m_vertex->buff[buff[index]];
+			const s32 x = static_cast<s32>(vertex.XYZ.X);
+			const s32 y = static_cast<s32>(vertex.XYZ.Y);
+			if (index == 0)
+			{
+				sample.minimum_x = sample.maximum_x = x;
+				sample.minimum_y = sample.maximum_y = y;
+				sample.minimum_z = sample.maximum_z = vertex.XYZ.Z;
+			}
+			else
+			{
+				sample.minimum_x = std::min(sample.minimum_x, x);
+				sample.minimum_y = std::min(sample.minimum_y, y);
+				sample.maximum_x = std::max(sample.maximum_x, x);
+				sample.maximum_y = std::max(sample.maximum_y, y);
+				sample.minimum_z = std::min(sample.minimum_z, vertex.XYZ.Z);
+				sample.maximum_z = std::max(sample.maximum_z, vertex.XYZ.Z);
+			}
+
+			if (PRIM->TME)
+			{
+				const bool fixed = PRIM->FST != 0;
+				const float s = fixed ? static_cast<float>(vertex.U) : vertex.ST.S;
+				const float t = fixed ? static_cast<float>(vertex.V) : vertex.ST.T;
+				sample.finite = sample.finite && std::isfinite(s) && std::isfinite(t) &&
+					(fixed || std::isfinite(vertex.RGBAQ.Q));
+				sample.texture_coordinates = fixed ? OmegaSceneTrace::TextureCoordinateKind::Uv :
+					OmegaSceneTrace::TextureCoordinateKind::Stq;
+				if (index == 0)
+				{
+					sample.minimum_s = sample.maximum_s = s;
+					sample.minimum_t = sample.maximum_t = t;
+					if (!fixed)
+						sample.minimum_q = sample.maximum_q = vertex.RGBAQ.Q;
+				}
+				else
+				{
+					sample.minimum_s = std::min(sample.minimum_s, s);
+					sample.minimum_t = std::min(sample.minimum_t, t);
+					sample.maximum_s = std::max(sample.maximum_s, s);
+					sample.maximum_t = std::max(sample.maximum_t, t);
+					if (!fixed)
+					{
+						sample.minimum_q = std::min(sample.minimum_q, vertex.RGBAQ.Q);
+						sample.maximum_q = std::max(sample.maximum_q, vertex.RGBAQ.Q);
+					}
+				}
+			}
+		}
+		OmegaSceneTrace::OnGsPrimitive(sample);
 	}
 
 	// Update rectangle for the current draw. Needs exclusive endpoints.
@@ -7482,4 +7640,3 @@ void GSState::GSPCRTCRegs::CalculateDisplayOffset(bool scanmask)
 		}
 	}
 }
-

@@ -312,6 +312,9 @@ def assert_runner_helper_contract(tools_directory: Path) -> None:
     vum_header = (producer_directory / "OmegaVumReadTrace.h").read_text(
         encoding="utf-8"
     )
+    scene_header = (producer_directory / "OmegaSceneTrace.h").read_text(
+        encoding="utf-8"
+    )
     vm_manager = (producer_directory / "VMManager.cpp").read_text(encoding="utf-8")
     dispatcher = (producer_directory / "R5900.cpp").read_text(encoding="utf-8")
     recompiler = (
@@ -692,6 +695,7 @@ def assert_runner_helper_contract(tools_directory: Path) -> None:
     for header_name, header in (
         ("front-end", producer_header),
         ("VUM", vum_header),
+        ("scene", scene_header),
     ):
         for lifecycle_method in (
             "PrepareAfterSavestateLoad()",
@@ -713,14 +717,20 @@ def assert_runner_helper_contract(tools_directory: Path) -> None:
     prepare_frontend = load_state.index(
         "OmegaFrontendTrace::PrepareAfterSavestateLoad()"
     )
+    prepare_scene = load_state.index("OmegaSceneTrace::PrepareAfterSavestateLoad()")
     commit_vum = load_state.index("OmegaVumReadTrace::CommitPreparedArm()")
     commit_frontend = load_state.index("OmegaFrontendTrace::CommitPreparedArm()")
-    if max(prepare_vum, prepare_frontend) >= min(commit_vum, commit_frontend):
-        raise RuntimeError("an Omega producer commits before both preparations finish")
+    commit_scene = load_state.index("OmegaSceneTrace::CommitPreparedArm()")
+    if max(prepare_vum, prepare_frontend, prepare_scene) >= min(
+        commit_vum, commit_frontend, commit_scene
+    ):
+        raise RuntimeError("an Omega producer commits before all preparations finish")
     if load_state.count("OmegaVumReadTrace::AbortSavestateArm()") != 2:
         raise RuntimeError("VUM producer is not aborted on both transaction failures")
     if load_state.count("OmegaFrontendTrace::AbortSavestateArm()") != 2:
         raise RuntimeError("front-end producer is not aborted on both transaction failures")
+    if load_state.count("OmegaSceneTrace::AbortSavestateArm()") != 2:
+        raise RuntimeError("scene producer is not aborted on both transaction failures")
 
     for producer_name, source in (
         ("front-end", producer),
@@ -745,11 +755,12 @@ def assert_runner_helper_contract(tools_directory: Path) -> None:
     reset = vm_manager[reset_start:reset_end]
     vum_reset = reset.index("OmegaVumReadTrace::OnVmResetStarted()")
     frontend_reset = reset.index("OmegaFrontendTrace::OnVmResetStarted()")
+    scene_reset = reset.index("OmegaSceneTrace::OnVmResetStarted()")
     first_state_clear = min(
         reset.index("vu1Thread.WaitVU()"),
         reset.index("Internal::ClearCPUExecutionCaches()"),
     )
-    if max(vum_reset, frontend_reset) >= first_state_clear:
+    if max(vum_reset, frontend_reset, scene_reset) >= first_state_clear:
         raise RuntimeError("an Omega reset hook runs after VM/JIT state starts clearing")
     frontend_reset_start = producer.index("void OnVmResetStarted()")
     frontend_reset_end = producer.index(
