@@ -227,6 +227,22 @@ namespace OmegaGdbRSP
 			return {};
 		}
 
+		// A raw '$' cannot legally appear inside a payload or a checksum field: the
+		// sender must escape it. Seeing one means the packet in flight was truncated
+		// or corrupted, so resynchronize onto the new packet. Without this the stray
+		// '$' is folded into the current payload and the following well-formed packet
+		// is destroyed with it, and a '$' arriving in a checksum field is reported as
+		// a protocol error that tears down the whole session.
+		//
+		// State::Escaped is deliberately excluded: "}$" is the legal encoding of 0x04
+		// and must keep decoding as payload data.
+		if (byte == '$' && m_state != State::Escaped)
+		{
+			Reset();
+			m_state = State::Payload;
+			return {};
+		}
+
 		switch (m_state)
 		{
 			case State::Payload:

@@ -130,6 +130,45 @@ TEST(OmegaGdbRSP, ParserRejectsBadChecksumAndOversizePayload)
 	EXPECT_EQ(event.kind, OmegaGdbRSP::ParserEventKind::Interrupt);
 }
 
+TEST(OmegaGdbRSP, ParserResynchronizesOnUnescapedPacketStart)
+{
+	// A '$' arriving mid-payload means the packet in flight was truncated. The
+	// following well-formed packet must survive rather than being absorbed into
+	// the damaged one and failing its checksum.
+	OmegaGdbRSP::PacketParser parser;
+	OmegaGdbRSP::ParserEvent event = FeedPacket(&parser, "$m0,4$g#67");
+	EXPECT_EQ(event.kind, OmegaGdbRSP::ParserEventKind::Packet);
+	EXPECT_EQ(event.payload, "g");
+
+	// A '$' in either checksum nibble position must also resynchronize instead of
+	// reporting a protocol error, which the server escalates to a disconnect.
+	parser.Reset();
+	event = FeedPacket(&parser, "$g#$g#67");
+	EXPECT_EQ(event.kind, OmegaGdbRSP::ParserEventKind::Packet);
+	EXPECT_EQ(event.payload, "g");
+
+	parser.Reset();
+	event = FeedPacket(&parser, "$g#6$g#67");
+	EXPECT_EQ(event.kind, OmegaGdbRSP::ParserEventKind::Packet);
+	EXPECT_EQ(event.payload, "g");
+
+	// Resynchronizing must not leave stale payload or checksum state behind.
+	parser.Reset();
+	event = FeedPacket(&parser, "$qqqq$#00");
+	EXPECT_EQ(event.kind, OmegaGdbRSP::ParserEventKind::Packet);
+	EXPECT_TRUE(event.payload.empty());
+}
+
+TEST(OmegaGdbRSP, ParserKeepsEscapedPacketStartAsPayload)
+{
+	// "}$" is the legal escape for 0x04 and must decode as data, not resynchronize.
+	OmegaGdbRSP::PacketParser parser;
+	const OmegaGdbRSP::ParserEvent event = FeedPacket(&parser, "$}$#a1");
+	EXPECT_EQ(event.kind, OmegaGdbRSP::ParserEventKind::Packet);
+	ASSERT_EQ(event.payload.size(), 1U);
+	EXPECT_EQ(static_cast<u8>(event.payload[0]), 0x04);
+}
+
 TEST(OmegaGdbRSP, QueryRepliesAreBounded)
 {
 	std::string reply;
