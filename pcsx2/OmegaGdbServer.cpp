@@ -686,13 +686,23 @@ namespace OmegaGdbServer
 			}
 			if (packet.front() == 'Z' || packet.front() == 'z')
 			{
-				const std::optional<OmegaGdbRSP::BreakpointRequest> request =
-					OmegaGdbRSP::ParseSoftwareBreakpoint(packet);
-				if (!request.has_value())
-					return SendPacket(socket, "E01");
-				if (!RunOnCPUThread(generation, [request] { return ChangeBreakpointOnCPUThread(*request); }, &result))
-					return false;
-				return SendPacket(socket, result.reply);
+				OmegaGdbRSP::BreakpointRequest request;
+				switch (OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request))
+				{
+					case OmegaGdbRSP::BreakpointPacketKind::Unsupported:
+						// Empty reply: the only way to tell the client this breakpoint
+						// type does not exist here.
+						return SendPacket(socket, "");
+					case OmegaGdbRSP::BreakpointPacketKind::SoftwareBreakpoint:
+						if (!RunOnCPUThread(
+								generation, [request] { return ChangeBreakpointOnCPUThread(request); }, &result))
+						{
+							return false;
+						}
+						return SendPacket(socket, result.reply);
+					default:
+						return SendPacket(socket, "E01");
+				}
 			}
 
 			const bool continue_request = (packet == "c");

@@ -113,8 +113,23 @@ namespace OmegaGdbRSP
 		u32 kind = 0;
 	};
 
+	enum class BreakpointPacketKind
+	{
+		// Not a z/Z packet at all.
+		NotBreakpoint,
+		// A z/Z type this endpoint does not implement. RSP requires an empty reply
+		// so the client marks the type unsupported; an error reply would instead
+		// claim the type exists and merely failed.
+		Unsupported,
+		// A z0/Z0 request this endpoint refuses. Answered with an error reply.
+		Malformed,
+		// A well-formed z0/Z0 request.
+		SoftwareBreakpoint,
+	};
+
 	std::optional<MemoryReadRequest> ParseMemoryRead(std::string_view packet);
 	std::optional<BreakpointRequest> ParseSoftwareBreakpoint(std::string_view packet);
+	BreakpointPacketKind ClassifyBreakpointPacket(std::string_view packet, BreakpointRequest* request);
 	bool IsSupportedThreadSelect(std::string_view packet);
 
 	// Returns true when the query is recognized. The reply can intentionally be empty.

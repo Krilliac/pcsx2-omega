@@ -19,9 +19,14 @@ RSP operations are:
 - up to 256 aligned four-byte EE software breakpoints (`Z0`/`z0`);
 - detach and connection-loss cleanup.
 
-Register and memory writes (`G`, `P`, `M`, and `X`) are rejected. Packets are
-bounded to 0x1000 payload bytes. This first loopback-only version uses normal
-RSP ACK/NACK validation but does not retain replies for NACK retransmission.
+Register and memory writes (`G`, `P`, `M`, and `X`) are rejected. Hardware
+breakpoints and watchpoints (`Z1`/`Z2`/`Z3`/`Z4` and their `z` forms) are
+answered with an empty packet, which is the only RSP reply that marks a
+breakpoint type unimplemented; an error reply would instead claim the type
+exists and merely failed, so GDB would keep requesting it. Packets are bounded
+to 0x1000 payload bytes. An unescaped `$` resynchronizes the parser onto a new
+packet. This first loopback-only version uses normal RSP ACK/NACK validation but
+does not retain replies for NACK retransmission.
 
 The RSP `k` packet closes only the debug session: it removes remote-owned
 state and leaves the VM paused. It never claims to terminate or shuts down the

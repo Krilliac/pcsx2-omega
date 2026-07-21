@@ -213,6 +213,45 @@ TEST(OmegaGdbRSP, SoftwareBreakpointsRequireAlignedR5900Instructions)
 	EXPECT_FALSE(OmegaGdbRSP::ParseSoftwareBreakpoint("Z1,00100000,4").has_value());
 }
 
+TEST(OmegaGdbRSP, UnsupportedBreakpointTypesAreReportedAsUnimplemented)
+{
+	OmegaGdbRSP::BreakpointRequest request;
+	EXPECT_EQ(OmegaGdbRSP::ClassifyBreakpointPacket("Z0,00100000,4", &request),
+		OmegaGdbRSP::BreakpointPacketKind::SoftwareBreakpoint);
+	EXPECT_TRUE(request.insert);
+	EXPECT_EQ(request.address, 0x00100000U);
+
+	request = {};
+	EXPECT_EQ(OmegaGdbRSP::ClassifyBreakpointPacket("z0,00100000,4", &request),
+		OmegaGdbRSP::BreakpointPacketKind::SoftwareBreakpoint);
+	EXPECT_FALSE(request.insert);
+
+	// Hardware breakpoints and the three watchpoint flavours are unimplemented, so
+	// they must classify as unsupported and draw an empty reply on the wire.
+	for (const char* packet : {"Z1,00100000,4", "Z2,00100000,4", "Z3,00100000,4", "Z4,00100000,4",
+			 "z1,00100000,4", "z4,00100000,4"})
+	{
+		EXPECT_EQ(OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request),
+			OmegaGdbRSP::BreakpointPacketKind::Unsupported)
+			<< packet;
+	}
+
+	// Software breakpoint requests this endpoint refuses stay error replies: the
+	// type is implemented, this particular request is not acceptable.
+	for (const char* packet : {"Z0,00100002,4", "Z0,00100000,2", "Z0,00100000,4;X1,0", "Z0", "z",
+			 "Z5,00100000,4"})
+	{
+		EXPECT_EQ(OmegaGdbRSP::ClassifyBreakpointPacket(packet, &request),
+			OmegaGdbRSP::BreakpointPacketKind::Malformed)
+			<< packet;
+	}
+
+	EXPECT_EQ(OmegaGdbRSP::ClassifyBreakpointPacket("m0,4", &request),
+		OmegaGdbRSP::BreakpointPacketKind::NotBreakpoint);
+	EXPECT_EQ(OmegaGdbRSP::ClassifyBreakpointPacket("", &request),
+		OmegaGdbRSP::BreakpointPacketKind::NotBreakpoint);
+}
+
 TEST(OmegaGdbRSP, ThreadSelectionIsNarrowAndSingleThreaded)
 {
 	EXPECT_TRUE(OmegaGdbRSP::IsSupportedThreadSelect("Hg0"));

@@ -355,6 +355,27 @@ namespace OmegaGdbRSP
 		return BreakpointRequest{packet.front() == 'Z', static_cast<u32>(address), static_cast<u32>(kind)};
 	}
 
+	BreakpointPacketKind ClassifyBreakpointPacket(const std::string_view packet, BreakpointRequest* request)
+	{
+		if (packet.empty() || (packet.front() != 'Z' && packet.front() != 'z'))
+			return BreakpointPacketKind::NotBreakpoint;
+
+		// Types 1 through 4 are hardware breakpoints and the three watchpoint
+		// flavours. This endpoint implements none of them, and only an empty reply
+		// says so: an "E01" reply tells the client the type is implemented and this
+		// particular insertion failed, so it keeps requesting them on every resume
+		// instead of falling back to software breakpoints.
+		if (packet.size() >= 2 && packet[1] >= '1' && packet[1] <= '4')
+			return BreakpointPacketKind::Unsupported;
+
+		const std::optional<BreakpointRequest> parsed = ParseSoftwareBreakpoint(packet);
+		if (!parsed.has_value())
+			return BreakpointPacketKind::Malformed;
+
+		*request = *parsed;
+		return BreakpointPacketKind::SoftwareBreakpoint;
+	}
+
 	bool IsSupportedThreadSelect(const std::string_view packet)
 	{
 		return packet == "Hg0" || packet == "Hg1" || packet == "Hc-1" || packet == "Hc0" || packet == "Hc1";
