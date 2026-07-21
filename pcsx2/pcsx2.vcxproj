@@ -893,6 +893,7 @@
     <ClInclude Include="VMManager.h" />
     <ClInclude Include="OmegaFrontendTrace.h" />
 	<ClInclude Include="OmegaGdbCall.h" />
+	<ClInclude Include="OmegaGdbLink.h" />
 	<ClInclude Include="OmegaGdbRSP.h" />
 	<ClInclude Include="OmegaGdbServer.h" />
     <ClInclude Include="OmegaVumReadTrace.h" />

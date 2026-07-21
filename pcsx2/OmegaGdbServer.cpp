@@ -7,6 +7,7 @@
 #include "Host.h"
 #include "OmegaFrontendTrace.h"
 #include "OmegaGdbCall.h"
+#include "OmegaGdbLink.h"
 #include "OmegaGdbRSP.h"
 #include "OmegaVumReadTrace.h"
 #include "VMManager.h"
@@ -42,6 +43,7 @@
 #else
 #include <arpa/inet.h>
 #include <cerrno>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -79,8 +81,9 @@ namespace OmegaGdbServer
 		// resolved before RunOnCPUThread() returns. Lifecycle code deliberately
 		// never writes it: see Shutdown().
 		OmegaGdbCall::CallSlot s_cpu_call_slot;
-		std::atomic<SocketHandle> s_listener{INVALID_SOCKET_HANDLE};
-		std::atomic<SocketHandle> s_client{INVALID_SOCKET_HANDLE};
+		// Opened by StartForVm() and handed to the socket thread when it starts,
+		// which from then on is its only user and its only closer.
+		SocketHandle s_listener = INVALID_SOCKET_HANDLE;
 		std::atomic<u64> s_generation{0};
 		std::atomic<u64> s_vm_epoch{0};
 		std::atomic<VMState> s_vm_state{VMState::Shutdown};
@@ -107,19 +110,64 @@ namespace OmegaGdbServer
 			return socket != INVALID_SOCKET_HANDLE;
 		}
 
-		void CloseSocket(std::atomic<SocketHandle>* socket)
+		// Unblocks whatever the socket thread has in flight on this handle without
+		// freeing the descriptor number, so the handle stays valid -- and stays the
+		// socket thread's -- until that thread retires it.
+		void ShutdownSocketHandle(const SocketHandle socket)
 		{
-			const SocketHandle value = socket->exchange(INVALID_SOCKET_HANDLE, std::memory_order_acq_rel);
-			if (!SocketIsValid(value))
+			if (!SocketIsValid(socket))
 				return;
 
 #ifdef _WIN32
-			shutdown(value, SD_BOTH);
-			closesocket(value);
+			shutdown(socket, SD_BOTH);
 #else
-			shutdown(value, SHUT_RDWR);
-			close(value);
+			shutdown(socket, SHUT_RDWR);
 #endif
+		}
+
+		// Socket thread only, and only after the handle has been retired.
+		void CloseSocketHandle(const SocketHandle socket)
+		{
+			if (!SocketIsValid(socket))
+				return;
+
+			ShutdownSocketHandle(socket);
+#ifdef _WIN32
+			closesocket(socket);
+#else
+			// Never retried on EINTR. POSIX leaves the descriptor's state
+			// unspecified after an interrupted close and Linux has already released
+			// it, so a retry would close whatever the host handed out under that
+			// number in the meantime.
+			close(socket);
+#endif
+		}
+
+		bool SetSocketNonBlocking(const SocketHandle socket, const bool non_blocking)
+		{
+#ifdef _WIN32
+			u_long mode = non_blocking ? 1 : 0;
+			return ioctlsocket(socket, FIONBIO, &mode) == 0;
+#else
+			const int flags = fcntl(socket, F_GETFL, 0);
+			if (flags < 0)
+				return false;
+			const int updated = non_blocking ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+			return fcntl(socket, F_SETFL, updated) == 0;
+#endif
+		}
+
+		// The accepted client, published by the socket thread. Every other thread
+		// reaches it only through RequestClientShutdown().
+		using ClientShutdownFn = void (*)(SocketHandle);
+		OmegaGdbLink::ClientRegistry<SocketHandle, ClientShutdownFn> s_clients{
+			INVALID_SOCKET_HANDLE, &ShutdownSocketHandle};
+
+		// Any thread. Names one exact generation, so a request that lost a race with
+		// a replacement client cannot touch that replacement.
+		void RequestClientShutdown(const u64 generation)
+		{
+			s_clients.RequestShutdown(generation);
 		}
 
 		// A signal-interrupted socket call is not a connection failure. Without this
@@ -131,6 +179,12 @@ namespace OmegaGdbServer
 #else
 			return errno == EINTR;
 #endif
+		}
+
+		bool GenerationIsCurrent(const u64 generation)
+		{
+			return !s_stop.load(std::memory_order_acquire) &&
+			       generation == s_generation.load(std::memory_order_acquire);
 		}
 
 		bool TraceModeConflicts()
@@ -167,36 +221,38 @@ namespace OmegaGdbServer
 			return true;
 		}
 
-		bool SendAll(const SocketHandle socket, const std::string_view data)
+		// Every reply, acknowledgement and negative acknowledgement carries the
+		// generation it belongs to, so a write that resumes after an interruption or
+		// a short write re-proves the session is still the current one before it
+		// touches the handle again.
+		bool SendAll(const SocketHandle socket, const u64 generation, const std::string_view data)
 		{
-			size_t sent = 0;
-			while (sent < data.size() && !s_stop.load(std::memory_order_acquire))
-			{
-				const size_t remaining = data.size() - sent;
-				const int chunk = static_cast<int>(std::min<size_t>(remaining, std::numeric_limits<int>::max()));
+			return OmegaGdbLink::SendAll(
+				data, [generation] { return GenerationIsCurrent(generation); },
+				[socket](const char* bytes, const size_t size) -> OmegaGdbLink::SendOutcome {
+					const int chunk = static_cast<int>(std::min<size_t>(size, std::numeric_limits<int>::max()));
 #ifdef _WIN32
-				const int result = send(socket, data.data() + sent, chunk, 0);
+					const int result = send(socket, bytes, chunk, 0);
 #else
 #ifdef MSG_NOSIGNAL
-				const int result = static_cast<int>(send(socket, data.data() + sent, static_cast<size_t>(chunk), MSG_NOSIGNAL));
+					const int result = static_cast<int>(send(socket, bytes, static_cast<size_t>(chunk), MSG_NOSIGNAL));
 #else
-				const int result = static_cast<int>(send(socket, data.data() + sent, static_cast<size_t>(chunk), 0));
+					const int result = static_cast<int>(send(socket, bytes, static_cast<size_t>(chunk), 0));
 #endif
 #endif
-				if (result < 0 && SocketErrorIsInterrupt())
-					continue;
-				if (result <= 0)
-					return false;
-				sent += static_cast<size_t>(result);
-			}
-			return sent == data.size();
+					if (result < 0 && SocketErrorIsInterrupt())
+						return {OmegaGdbLink::SendStatus::Interrupted, 0};
+					if (result <= 0)
+						return {OmegaGdbLink::SendStatus::Failed, 0};
+					return {OmegaGdbLink::SendStatus::Sent, static_cast<size_t>(result)};
+				});
 		}
 
-		bool SendPacket(const SocketHandle socket, const std::string_view payload)
+		bool SendPacket(const SocketHandle socket, const u64 generation, const std::string_view payload)
 		{
 			if (payload.size() > OmegaGdbRSP::MAX_PACKET_PAYLOAD)
 				return false;
-			return SendAll(socket, OmegaGdbRSP::FramePacket(payload));
+			return SendAll(socket, generation, OmegaGdbRSP::FramePacket(payload));
 		}
 
 		bool IsTaggedBreakpoint(const BreakPoint& breakpoint, const bool temporary, const u32 address)
@@ -310,12 +366,21 @@ namespace OmegaGdbServer
 			return was_exclusive;
 		}
 
+		// Invalidation is always ordered the same way: retire the exact generation
+		// first, then ask for that one generation to be shut down, then wake the
+		// waiters. The bump returns the generation it retired, so the request can
+		// only ever name a session this call is entitled to end -- never a
+		// replacement the socket thread published in the meantime.
+		void InvalidateCurrentGeneration()
+		{
+			RequestClientShutdown(s_generation.fetch_add(1, std::memory_order_acq_rel));
+			s_state_cv.notify_all();
+		}
+
 		void FailSessionOnCPUThread()
 		{
 			CleanupSessionOnCPUThread(false);
-			s_generation.fetch_add(1, std::memory_order_acq_rel);
-			CloseSocket(&s_client);
-			s_state_cv.notify_all();
+			InvalidateCurrentGeneration();
 		}
 
 		void QueueOrphanCleanup(const u64 generation)
@@ -332,7 +397,7 @@ namespace OmegaGdbServer
 			u64 expected = generation;
 			if (s_generation.compare_exchange_strong(expected, generation + 1, std::memory_order_acq_rel))
 			{
-				CloseSocket(&s_client);
+				RequestClientShutdown(generation);
 				QueueOrphanCleanup(generation);
 				s_state_cv.notify_all();
 			}
@@ -677,46 +742,46 @@ namespace OmegaGdbServer
 			const SocketHandle socket, const u64 generation, const std::string_view packet, bool* detach)
 		{
 			if (packet.empty())
-				return SendPacket(socket, "");
+				return SendPacket(socket, generation, "");
 
 			std::string reply;
 			if (OmegaGdbRSP::HandleQuery(packet, &reply))
-				return SendPacket(socket, reply);
+				return SendPacket(socket, generation, reply);
 
 			if (packet == "qC")
-				return SendPacket(socket, "QC1");
+				return SendPacket(socket, generation, "QC1");
 			if (packet == "qfThreadInfo")
-				return SendPacket(socket, "m1");
+				return SendPacket(socket, generation, "m1");
 			if (packet == "qsThreadInfo")
-				return SendPacket(socket, "l");
+				return SendPacket(socket, generation, "l");
 			if (packet == "qAttached")
-				return SendPacket(socket, "1");
+				return SendPacket(socket, generation, "1");
 			if (packet == "qOffsets")
-				return SendPacket(socket, "Text=0;Data=0;Bss=0");
+				return SendPacket(socket, generation, "Text=0;Data=0;Bss=0");
 			if (OmegaGdbRSP::IsSupportedThreadSelect(packet) || packet == "T1")
-				return SendPacket(socket, "OK");
+				return SendPacket(socket, generation, "OK");
 
 			CpuResult result;
 			if (packet == "?")
 			{
 				if (!RunOnCPUThread(generation, &StopReasonOnCPUThread, &result))
 					return false;
-				return SendPacket(socket, result.reply);
+				return SendPacket(socket, generation, result.reply);
 			}
 			if (packet == "g")
 			{
 				if (!RunOnCPUThread(generation, &ReadRegistersOnCPUThread, &result))
 					return false;
-				return SendPacket(socket, result.reply);
+				return SendPacket(socket, generation, result.reply);
 			}
 			if (packet.front() == 'm')
 			{
 				const std::optional<OmegaGdbRSP::MemoryReadRequest> request = OmegaGdbRSP::ParseMemoryRead(packet);
 				if (!request.has_value())
-					return SendPacket(socket, "E01");
+					return SendPacket(socket, generation, "E01");
 				if (!RunOnCPUThread(generation, [request] { return ReadMemoryOnCPUThread(*request); }, &result))
 					return false;
-				return SendPacket(socket, result.reply);
+				return SendPacket(socket, generation, result.reply);
 			}
 			if (packet.front() == 'Z' || packet.front() == 'z')
 			{
@@ -726,16 +791,16 @@ namespace OmegaGdbServer
 					case OmegaGdbRSP::BreakpointPacketKind::Unsupported:
 						// Empty reply: the only way to tell the client this breakpoint
 						// type does not exist here.
-						return SendPacket(socket, "");
+						return SendPacket(socket, generation, "");
 					case OmegaGdbRSP::BreakpointPacketKind::SoftwareBreakpoint:
 						if (!RunOnCPUThread(
 								generation, [request] { return ChangeBreakpointOnCPUThread(request); }, &result))
 						{
 							return false;
 						}
-						return SendPacket(socket, result.reply);
+						return SendPacket(socket, generation, result.reply);
 					default:
-						return SendPacket(socket, "E01");
+						return SendPacket(socket, generation, "E01");
 				}
 			}
 
@@ -747,7 +812,7 @@ namespace OmegaGdbServer
 				{
 					return false;
 				}
-				return SendPacket(socket, "S05");
+				return SendPacket(socket, generation, "S05");
 			}
 
 			if (packet == "D")
@@ -755,7 +820,7 @@ namespace OmegaGdbServer
 				if (!RunOnCPUThread(generation, &DetachOnCPUThread, &result))
 					return false;
 				*detach = true;
-				return SendPacket(socket, result.reply);
+				return SendPacket(socket, generation, result.reply);
 			}
 			if (packet == "k")
 			{
@@ -766,9 +831,9 @@ namespace OmegaGdbServer
 				return false;
 			}
 			if (packet.front() == 'G' || packet.front() == 'P' || packet.front() == 'M' || packet.front() == 'X')
-				return SendPacket(socket, "E03");
+				return SendPacket(socket, generation, "E03");
 
-			return SendPacket(socket, "");
+			return SendPacket(socket, generation, "");
 		}
 
 		void ClientLoop(const SocketHandle socket, const u64 generation)
@@ -799,7 +864,7 @@ namespace OmegaGdbServer
 						case OmegaGdbRSP::ParserEventKind::None:
 							break;
 						case OmegaGdbRSP::ParserEventKind::ChecksumError:
-							if (!SendAll(socket, "-"))
+							if (!SendAll(socket, generation, "-"))
 								detach = true;
 							break;
 						case OmegaGdbRSP::ParserEventKind::ProtocolError:
@@ -809,14 +874,14 @@ namespace OmegaGdbServer
 						{
 							CpuResult result;
 							if (!RunOnCPUThread(generation, &InterruptOnCPUThread, &result) ||
-								!SendPacket(socket, result.reply))
+								!SendPacket(socket, generation, result.reply))
 							{
 								detach = true;
 							}
 							break;
 						}
 						case OmegaGdbRSP::ParserEventKind::Packet:
-							if (!SendAll(socket, "+") || !ProcessPacket(socket, generation, event.payload, &detach))
+							if (!SendAll(socket, generation, "+") || !ProcessPacket(socket, generation, event.payload, &detach))
 								detach = true;
 							break;
 					}
@@ -824,20 +889,47 @@ namespace OmegaGdbServer
 			}
 		}
 
+		// Unpublishes this thread's client and closes it here. Retiring it first is
+		// what makes the close safe: from that point no other thread can be inside,
+		// or enter, RequestClientShutdown() with this handle, so the descriptor
+		// number cannot be handed to a new socket while another thread still means
+		// to use it.
+		void RetireClientOnSocketThread()
+		{
+			CloseSocketHandle(s_clients.Retire());
+		}
+
 		void MainLoop()
 		{
 			Threading::SetNameOfCurrentThread("Omega GDB RSP");
-			while (!s_stop.load(std::memory_order_acquire))
-			{
-				const SocketHandle listener = s_listener.load(std::memory_order_acquire);
-				if (!SocketIsValid(listener))
-					break;
+			const SocketHandle listener = s_listener;
+			if (!SocketIsValid(listener))
+				return;
 
-				const SocketHandle socket = accept(listener, nullptr, nullptr);
-				if (!SocketIsValid(socket))
+			for (;;)
+			{
+				SocketHandle socket = INVALID_SOCKET_HANDLE;
+				const OmegaGdbLink::AcceptStep step = OmegaGdbLink::RunAcceptStep(
+					[] { return s_stop.load(std::memory_order_acquire); },
+					// Bounded, so a stop is honoured within one poll window instead
+					// of waiting on a client that may never connect. That is what
+					// lets Shutdown() ask for the thread to leave rather than
+					// closing the listener out from under it.
+					[listener] { return SocketReadable(listener); },
+					[listener, &socket] {
+						socket = accept(listener, nullptr, nullptr);
+						return SocketIsValid(socket);
+					});
+				if (step == OmegaGdbLink::AcceptStep::Stop)
+					break;
+				if (step != OmegaGdbLink::AcceptStep::Accepted)
+					continue;
+
+				// accept() may hand back the listener's non-blocking mode, which
+				// would turn every recv() in the session into a busy poll.
+				if (!SetSocketNonBlocking(socket, false))
 				{
-					if (s_stop.load(std::memory_order_acquire))
-						break;
+					CloseSocketHandle(socket);
 					continue;
 				}
 
@@ -847,7 +939,17 @@ namespace OmegaGdbServer
 #endif
 
 				const u64 generation = s_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
-				s_client.store(socket, std::memory_order_release);
+				s_clients.Publish(socket, generation);
+				// An invalidation that landed between the bump above and the
+				// publication found nothing to shut down. Re-read the generation now
+				// that the publication lock has ordered the two against each other,
+				// so the miss cannot leave this client running unattended.
+				if (!GenerationIsCurrent(generation))
+				{
+					RetireClientOnSocketThread();
+					continue;
+				}
+
 				CpuResult prepared;
 				if (RunOnCPUThread(generation, [generation] { return PrepareSessionOnCPUThread(generation); }, &prepared))
 					ClientLoop(socket, generation);
@@ -859,8 +961,17 @@ namespace OmegaGdbServer
 					u64 expected = generation;
 					s_generation.compare_exchange_strong(expected, generation + 1, std::memory_order_acq_rel);
 				}
-				CloseSocket(&s_client);
+				// Every read and write on this client has returned, so retire and
+				// close it before accepting a replacement. No two clients are ever
+				// published at once, so a shutdown request naming the session that
+				// just ended can never reach the one that follows it.
+				RetireClientOnSocketThread();
 			}
+
+			// The socket thread has owned the listener since it started and is its
+			// only closer, so nothing else can be using this handle now.
+			CloseSocketHandle(listener);
+			s_listener = INVALID_SOCKET_HANDLE;
 		}
 
 		bool OpenListener(const u16 port)
@@ -880,15 +991,16 @@ namespace OmegaGdbServer
 			address.sin_family = AF_INET;
 			address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 			address.sin_port = htons(port);
+			// Non-blocking, because the socket thread polls the listener for
+			// readiness rather than parking in accept() until a client arrives.
 			if (bind(listener, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0 ||
-				listen(listener, 1) != 0)
+				listen(listener, 1) != 0 || !SetSocketNonBlocking(listener, true))
 			{
-				std::atomic<SocketHandle> failed_listener{listener};
-				CloseSocket(&failed_listener);
+				CloseSocketHandle(listener);
 				return false;
 			}
 
-			s_listener.store(listener, std::memory_order_release);
+			s_listener = listener;
 			return true;
 		}
 
@@ -899,9 +1011,7 @@ namespace OmegaGdbServer
 
 			s_vm_epoch.fetch_add(1, std::memory_order_acq_rel);
 			CleanupSessionOnCPUThread(false);
-			s_generation.fetch_add(1, std::memory_order_acq_rel);
-			CloseSocket(&s_client);
-			s_state_cv.notify_all();
+			InvalidateCurrentGeneration();
 		}
 	} // namespace
 
@@ -977,7 +1087,10 @@ namespace OmegaGdbServer
 		catch (...)
 		{
 			s_stop.store(true, std::memory_order_release);
-			CloseSocket(&s_listener);
+			// Ownership never reached the socket thread, so this thread is still the
+			// listener's only user and closes it here.
+			CloseSocketHandle(s_listener);
+			s_listener = INVALID_SOCKET_HANDLE;
 			Console.Error("[OmegaGdbServer] Failed to start the socket thread.");
 #ifdef _WIN32
 			if (s_winsock_started)
@@ -1003,10 +1116,10 @@ namespace OmegaGdbServer
 		s_vm_epoch.fetch_add(1, std::memory_order_acq_rel);
 		CleanupSessionOnCPUThread(false);
 		s_stop.store(true, std::memory_order_release);
-		s_generation.fetch_add(1, std::memory_order_acq_rel);
-		CloseSocket(&s_client);
-		CloseSocket(&s_listener);
-		s_state_cv.notify_all();
+		// Ask the socket thread to leave; never close its descriptors from here. It
+		// unblocks its client through the publication and notices the stop within one
+		// bounded listener poll, then closes both handles itself on the way out.
+		InvalidateCurrentGeneration();
 		if (s_thread.joinable())
 			s_thread.join();
 

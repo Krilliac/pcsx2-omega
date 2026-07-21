@@ -179,6 +179,7 @@ set(pcsx2Headers
 	MemoryTypes.h
 	OmegaFrontendTrace.h
 	OmegaGdbCall.h
+	OmegaGdbLink.h
 	OmegaGdbRSP.h
 	OmegaGdbServer.h
 	OmegaVumReadTrace.h
