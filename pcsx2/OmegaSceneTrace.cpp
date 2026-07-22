@@ -95,14 +95,14 @@ namespace OmegaSceneTrace
 				Sleep(INFINITE);
 		}
 
-		int __cdecl SecureInheritedOutputAtProcessEntry()
+		void __cdecl SecureInheritedOutputAtProcessEntry()
 		{
 			char trace_enabled[3] = {};
 			SetLastError(ERROR_SUCCESS);
 			const DWORD trace_length = GetEnvironmentVariableA(
 				"OMEGA_SCENE_TRACE", trace_enabled, static_cast<DWORD>(std::size(trace_enabled)));
 			if (trace_length == 0 && GetLastError() == ERROR_ENVVAR_NOT_FOUND)
-				return 0;
+				return;
 			if (trace_length != 1 || trace_enabled[0] != '1')
 				RejectProcessEntryEnvironment(ERROR_INVALID_DATA);
 
@@ -137,13 +137,22 @@ namespace OmegaSceneTrace
 
 			s_process_entry_output_handle_value = static_cast<ULONG_PTR>(parsed);
 			InterlockedExchange(&s_process_entry_output_handle_secured, 1);
-			return 0;
+			return;
 		}
 
 #if defined(_MSC_VER)
 #pragma section(".CRT$XCT", read)
-		__declspec(allocate(".CRT$XCT")) int(__cdecl* const s_process_entry_output_guard)() =
-			SecureInheritedOutputAtProcessEntry;
+		// /OPT:REF may otherwise discard a hand-authored CRT initializer even
+		// though this translation unit also contributes referenced service code.
+		// Give the initializer external C linkage and force-retain that exact
+		// symbol so the inherited handle is secured before normal constructors.
+		extern "C" __declspec(allocate(".CRT$XCT")) void(__cdecl* const
+			omega_scene_trace_process_entry_output_guard)() = SecureInheritedOutputAtProcessEntry;
+#if defined(_M_X64) || defined(_M_AMD64)
+#pragma comment(linker, "/include:omega_scene_trace_process_entry_output_guard")
+#else
+#pragma comment(linker, "/include:_omega_scene_trace_process_entry_output_guard")
+#endif
 #else
 		struct ProcessEntryOutputGuard
 		{
@@ -1842,6 +1851,15 @@ namespace OmegaSceneTrace
 		}
 		if (request_shutdown)
 			RequestShutdown();
+	}
+
+	bool NeedsGsBoundaryFlush()
+	{
+		if (!IsGsArmed())
+			return false;
+		std::lock_guard lock(s_mutex);
+		return (s_state.phase == Phase::Armed || s_state.phase == Phase::CpuClosed) &&
+		       !s_state.private_draw_vertices.empty();
 	}
 
 	void OnGsVSync()

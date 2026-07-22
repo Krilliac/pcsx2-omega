@@ -113,6 +113,10 @@ namespace OmegaSceneTrace
 		u32 destination_buffer_index, u32 destination_vertex_index);
 	void OnGsPrimitive(const GsPrimitiveSample& sample);
 	void OnGsDraw(bool submitted, u64 private_state_key);
+	// [GS thread] A normal VSYNC flush may intentionally retain an offscreen
+	// draw. The private producer requires an explicit boundary flush so derived
+	// frame attribution cannot silently cross a video-frame boundary.
+	bool NeedsGsBoundaryFlush();
 	void OnGsVSync();
 	void OnGsSoftReset();
 

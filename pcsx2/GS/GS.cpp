@@ -451,6 +451,12 @@ void GSvsync(u32 field, bool registers_written)
 	// Do not move the flush into the VSync() method. It's here because EE transfers
 	// get cleared in HW VSync, and may be needed for a buffered draw (FFX FMVs).
 	g_gs_renderer->Flush(GSState::VSYNC);
+	// The normal VSYNC path may deliberately retain an offscreen draw. During
+	// bounded scene research, force only such an observed pending draw through
+	// the renderer-neutral flush boundary so its anonymous frame attribution is
+	// complete before the producer closes this GS frame.
+	if (OmegaSceneTrace::NeedsGsBoundaryFlush())
+		g_gs_renderer->Flush(GSState::UNKNOWN);
 	OmegaSceneTrace::OnGsVSync();
 	g_gs_renderer->VSync(field, registers_written, g_gs_renderer->IsIdleFrame());
 }

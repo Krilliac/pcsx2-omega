@@ -57,6 +57,7 @@ def verify(root: Path) -> None:
         "OnGsVertexCopied(u32 source_buffer_index, u32 source_vertex_index",
         "OnGsPrimitive(const GsPrimitiveSample& sample)",
         "OnGsDraw(bool submitted, u64 private_state_key)",
+        "NeedsGsBoundaryFlush()",
         "OnGsVSync()",
         "OnGsSoftReset()",
     ):
@@ -71,6 +72,8 @@ def verify(root: Path) -> None:
     for marker in (
         "InterlockedExchange64(",
         "No unconsumed process-entry output handle was available.",
+        "omega_scene_trace_process_entry_output_guard",
+        'comment(linker, "/include:omega_scene_trace_process_entry_output_guard")',
         "MAX_FIXED_OUTPUT_BYTES",
         "static_assert(MAX_FIXED_OUTPUT_BYTES <= MAX_OUTPUT_BYTES)",
         "sample.finite",
@@ -206,9 +209,19 @@ def verify(root: Path) -> None:
 
     vsync = function_body(gs, "void GSvsync", "int GSfreeze")
     flush_position = require(vsync, "Flush(GSState::VSYNC)", "GSvsync")
+    pending_position = require(
+        vsync, "OmegaSceneTrace::NeedsGsBoundaryFlush()", "GSvsync"
+    )
+    boundary_flush_position = require(vsync, "Flush(GSState::UNKNOWN)", "GSvsync")
     close_position = require(vsync, "OmegaSceneTrace::OnGsVSync()", "GSvsync")
     present_position = require(vsync, "->VSync(", "GSvsync")
-    if not flush_position < close_position < present_position:
+    if not (
+        flush_position
+        < pending_position
+        < boundary_flush_position
+        < close_position
+        < present_position
+    ):
         raise RuntimeError("GS frame closure is not between renderer flush and presentation")
 
     # The packet ABI remains untouched; tags use a separate ring command.
