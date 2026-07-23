@@ -84,9 +84,19 @@ Normal stdout/stderr are fixed categorical messages and contain no counts,
 paths, identities, hashes, extrema, or exception text. An optional detailed
 report requires both `--private-report-inherited-handle` and an empty inherited
 `OMEGA_SCENE_PRIVATE_REPORT_HANDLE`. Report row and byte limits are
-caller-tightenable beneath immutable ceilings. Every omitted row is counted
+caller-tightenable beneath immutable ceilings. The row limit is one total
+budget consumed deterministically in this fixed order: sites, records, INL
+rows, VIF rows, camera samples, draws, then edges. Every omitted row is counted
 explicitly. The digest is labeled as a consistency aid, never authentication.
 No report contains the original binary fragment or payload bytes.
+
+The validator is not the path, file-identity, reparse-point, link-count, lock,
+mutation, cleanup, or atomic-publication boundary. Direct use with owner data
+is forbidden until the shared runner below exists and passes its synthetic
+security suite. The validator makes a best-effort attempt to truncate an empty
+report destination if a write or flush fails, but process termination or a
+second I/O failure can still leave incomplete output. A nonzero validator exit
+therefore makes every report byte unusable.
 
 Synthetic validation:
 
@@ -116,9 +126,12 @@ security and lifecycle results. Only then add a scene wrapper which:
 3. launches one bounded job, waits for the configured frame/timeout terminal
    condition, and seals the fragment at 16 MiB;
 4. invokes the validator in a separate process through inherited input and,
-   only when explicitly requested, an empty inherited private-report handle;
-5. reconciles process, producer, fragment, validation, and cleanup terminal
-   states without printing private paths, addresses, names, hashes, or values.
+   only when explicitly requested, a temporary empty inherited private-report
+   handle;
+5. reconciles child success, report size, file identity, producer, fragment,
+   validation, and cleanup terminal states before atomically publishing the
+   temporary report; a failed reconciliation removes or quarantines the
+   incomplete temporary output without treating it as evidence.
 
 A fake child must exercise success, timeout, mutation, inherited-handle,
 reparse, link-count, report-cap, and cleanup failures before any owner data is

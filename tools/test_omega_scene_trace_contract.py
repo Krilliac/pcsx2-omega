@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
@@ -165,21 +166,31 @@ def verify_private_part_wire_layout(root: Path, service: str, model_header: str)
     primitive_enum = function_body(
         model_header, "enum class PrimitiveKind", "inline constexpr std::size_t"
     )
-    primitive_markers = (
-        "Point,",
-        "Line,",
-        "LineStrip,",
-        "Triangle,",
-        "TriangleStrip,",
-        "TriangleFan,",
-        "Sprite,",
+    primitive_open = require(primitive_enum, "{", "scene primitive enum")
+    primitive_close = require(
+        primitive_enum[primitive_open + 1 :], "}", "scene primitive enum"
+    ) + primitive_open + 1
+    primitive_body = primitive_enum[primitive_open + 1 : primitive_close]
+    primitive_body = re.sub(r"/\*.*?\*/", "", primitive_body, flags=re.DOTALL)
+    primitive_body = re.sub(r"//[^\r\n]*", "", primitive_body)
+    primitive_entries = tuple(
+        entry.strip() for entry in primitive_body.split(",") if entry.strip()
     )
-    primitive_positions = [
-        require(primitive_enum, marker, "scene primitive enum")
-        for marker in primitive_markers
-    ]
-    if primitive_positions != sorted(primitive_positions):
-        raise RuntimeError("scene primitive enum order drifted")
+    expected_primitive_entries = (
+        "Point",
+        "Line",
+        "LineStrip",
+        "Triangle",
+        "TriangleStrip",
+        "TriangleFan",
+        "Sprite",
+        "Count",
+    )
+    if primitive_entries != expected_primitive_entries:
+        raise RuntimeError(
+            "scene primitive enum must contain exactly seven kinds followed by Count"
+        )
+    primitive_markers = expected_primitive_entries[:-1]
 
     extrema_bytes = 1 + 6 * (1 + 2 * 8)
     producer_row_widths = (

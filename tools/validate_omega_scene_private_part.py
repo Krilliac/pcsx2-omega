@@ -83,6 +83,15 @@ TEXTURE_KINDS = ("none", "stq", "uv")
 DRAW_DISPOSITIONS = ("submitted", "skipped_by_gs_state")
 VIF_MODES = ("normal", "offset", "difference")
 VIF_CYCLE_CLASSES = ("contiguous", "fill", "skip")
+PRIVATE_REPORT_TABLE_NAMES = (
+    "sites",
+    "records",
+    "inl_rows",
+    "vif_rows",
+    "camera_samples",
+    "draws",
+    "edges",
+)
 
 FIXED_HEADER_BYTES = len(PART_MAGIC) + 4 + 32 + len(COUNT_NAMES) * 4
 FRAME_BYTES = 4
@@ -425,6 +434,14 @@ def parse_part(
         occurrences = int(row["occurrences"])
         source_offset = int(row["source_relative_byte_offset"])
         source_byte_count = source_word_count * 4 + prefix
+        # Vif_Unpack normalizes raw WL zero to 256 for its fill predicate;
+        # OmegaSceneTrace then chooses fill, skip, or contiguous in that order.
+        normalized_cycle_wl = cycle_wl if cycle_wl else 256
+        expected_cycle_class = (
+            1
+            if cycle_cl < normalized_cycle_wl
+            else (2 if cycle_wl < cycle_cl else 0)
+        )
         if (
             not _known_id(frame, count_map["frames"])
             or not _known_id(record, count_map["records"])
@@ -432,12 +449,14 @@ def parse_part(
                 destination_extent, count_map["vif_destination_extents"]
             )
             or source_word_count == 0
-            or remaining == 0
+            or remaining < 1
+            or remaining > 256
             or prefix > 15
             or mode >= len(VIF_MODES)
             or cycle_cl > 256
             or cycle_wl > 256
             or cycle_class >= len(VIF_CYCLE_CLASSES)
+            or cycle_class != expected_cycle_class
             or components < 1
             or components > 4
             or bits not in (5, 8, 16, 32)
@@ -560,20 +579,15 @@ def encode_private_report(
         raise ScenePartValidationError("private report byte limit is invalid")
     tables: dict[str, object] = {}
     omitted: dict[str, int] = {}
-    for name in (
-        "sites",
-        "records",
-        "inl_rows",
-        "vif_rows",
-        "camera_samples",
-        "draws",
-        "edges",
-    ):
+    remaining_rows = maximum_rows
+    for name in PRIVATE_REPORT_TABLE_NAMES:
         rows = part[name]
         if not isinstance(rows, list):
             raise ScenePartValidationError("internal private scene table mismatch")
-        tables[name] = rows[:maximum_rows]
-        omitted[name] = len(rows) - min(len(rows), maximum_rows)
+        retained_rows = min(len(rows), remaining_rows)
+        tables[name] = rows[:retained_rows]
+        omitted[name] = len(rows) - retained_rows
+        remaining_rows -= retained_rows
     document = {
         "schema": "omega-scene-private-report-v1",
         "digest_label": "runtime_config_consistency_only_not_authentication",
@@ -607,21 +621,52 @@ def encode_private_report(
         raise ScenePartValidationError("private report encoding failed") from error
 
 
+def _close_windows_handle(handle: int) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = (wintypes.HANDLE,)
+    close_handle.restype = wintypes.BOOL
+    if not close_handle(wintypes.HANDLE(handle)):
+        error_code = ctypes.get_last_error()
+        raise OSError(error_code, "raw inherited file handle close failed")
+
+
 def _take_inherited_handle(environment_name: str, flags: int) -> int:
     if os.name != "nt":
         raise OSError("inherited file handles require Windows")
     value = os.environ.pop(environment_name, "")
     if not value.isascii() or not value.isdecimal() or value.startswith("0"):
         raise OSError("inherited file handle is malformed")
-    handle = int(value, 10)
-    if handle <= 0 or handle >= 1 << (8 * struct.calcsize("P")):
+    maximum_handle = (1 << (8 * struct.calcsize("P"))) - 1
+    if len(value) > len(str(maximum_handle)):
+        raise OSError("inherited file handle is outside the host range")
+    try:
+        handle = int(value, 10)
+    except (OverflowError, ValueError) as error:
+        raise OSError("inherited file handle is malformed") from error
+    if handle <= 0 or handle > maximum_handle:
         raise OSError("inherited file handle is outside the host range")
     import msvcrt
 
-    os.set_handle_inheritable(handle, False)
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
-    return msvcrt.open_osfhandle(handle, flags)
+    try:
+        os.set_handle_inheritable(handle, False)
+        descriptor = msvcrt.open_osfhandle(handle, flags)
+        if descriptor < 0:
+            raise OSError("inherited file handle adoption failed")
+        return descriptor
+    except (OSError, OverflowError, ValueError) as error:
+        try:
+            _close_windows_handle(handle)
+        except OSError as close_error:
+            raise OSError(
+                "inherited file handle adoption and close failed"
+            ) from close_error
+        raise OSError("inherited file handle adoption failed") from error
 
 
 def _close_unconsumed_inherited_handle(environment_name: str, flags: int) -> bool:
@@ -664,6 +709,7 @@ def _read_inherited_input() -> bytes:
 
 def _write_inherited_report(raw: bytes, maximum_bytes: int) -> None:
     descriptor = _take_inherited_handle(REPORT_HANDLE_ENV, os.O_WRONLY)
+    publication_started = False
     try:
         if not raw or len(raw) > maximum_bytes:
             raise ScenePartValidationError("private report exceeds its byte limit")
@@ -675,11 +721,23 @@ def _write_inherited_report(raw: bytes, maximum_bytes: int) -> None:
         view = memoryview(raw)
         offset = 0
         while offset < len(view):
+            publication_started = True
             written = os.write(descriptor, view[offset:])
             if written <= 0:
                 raise OSError("private report write made no progress")
             offset += written
         os.fsync(descriptor)
+    except (OSError, ScenePartValidationError) as error:
+        if publication_started:
+            try:
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                os.ftruncate(descriptor, 0)
+                os.fsync(descriptor)
+            except OSError as rollback_error:
+                raise OSError(
+                    "private report write failed and incomplete output may remain"
+                ) from rollback_error
+        raise
     finally:
         os.close(descriptor)
 

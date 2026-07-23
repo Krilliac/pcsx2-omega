@@ -13,6 +13,7 @@ import os
 import struct
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 
@@ -248,6 +249,21 @@ class ScenePartTests(unittest.TestCase):
         self.assertEqual(report["omitted_rows"]["draws"], 1)
         self.assertEqual(report["omitted_rows"]["edges"], 1)
 
+    def test_private_report_row_limit_is_one_total_fixed_order_budget(self) -> None:
+        parsed = validator.parse_part(_encode(_tables()))
+        report = json.loads(validator.encode_private_report(parsed, 3))
+        retained_rows = sum(
+            len(report["tables"][name])
+            for name in validator.PRIVATE_REPORT_TABLE_NAMES
+        )
+        self.assertEqual(retained_rows, 3)
+        self.assertEqual(len(report["tables"]["sites"]), 1)
+        self.assertEqual(len(report["tables"]["records"]), 1)
+        self.assertEqual(len(report["tables"]["inl_rows"]), 1)
+        self.assertEqual(report["tables"]["vif_rows"], [])
+        self.assertEqual(report["omitted_rows"]["vif_rows"], 1)
+        self.assertEqual(report["omitted_rows"]["edges"], 1)
+
     def test_fixed_header_and_byte_reconciliation_fail_closed(self) -> None:
         valid = _encode(_tables())
         candidates = {
@@ -317,7 +333,32 @@ class ScenePartTests(unittest.TestCase):
         nan_camera["camera_samples"][0] = (1, 1, math.nan)
         mutations.append(nan_camera)
 
+        infinite_camera = _tables()
+        infinite_camera["camera_samples"][0] = (1, 1, math.inf)
+        mutations.append(infinite_camera)
+
+        negative_zero_camera = _tables()
+        negative_zero_camera["camera_samples"][0] = (1, 1, -0.0)
+        mutations.append(negative_zero_camera)
+
         for index, tables in enumerate(mutations):
+            with self.subTest(index=index), self.assertRaises(
+                validator.ScenePartValidationError
+            ):
+                validator.parse_part(_encode(tables))
+
+    def test_draw_ranges_reject_nonfinite_reversed_and_noncanonical_zero(self) -> None:
+        invalid_ranges = (
+            struct.pack("<Bdd", 1, 1.0, math.inf),
+            struct.pack("<Bdd", 1, 5.0, 1.0),
+            struct.pack("<Bdd", 1, -0.0, 0.0),
+            struct.pack("<Bdd", 0, 1.0, 0.0),
+        )
+        for index, invalid_range in enumerate(invalid_ranges):
+            tables = _tables()
+            extrema = bytearray(tables["draws"][0]["extrema"])
+            extrema[1 : 1 + validator.OPTIONAL_RANGE_BYTES] = invalid_range
+            tables["draws"][0]["extrema"] = bytes(extrema)
             with self.subTest(index=index), self.assertRaises(
                 validator.ScenePartValidationError
             ):
@@ -341,9 +382,52 @@ class ScenePartTests(unittest.TestCase):
         row[12] = 5
         bad_five_bit["vif_rows"][0] = tuple(row)
 
-        for tables in (bad_mode, duplicate, missing_extent, bad_five_bit):
+        bad_remaining_zero = _tables()
+        row = list(bad_remaining_zero["vif_rows"][0])
+        row[4] = 0
+        bad_remaining_zero["vif_rows"][0] = tuple(row)
+
+        bad_remaining_large = _tables()
+        row = list(bad_remaining_large["vif_rows"][0])
+        row[4] = 257
+        bad_remaining_large["vif_rows"][0] = tuple(row)
+
+        contradictory_cycle_class = _tables()
+        row = list(contradictory_cycle_class["vif_rows"][0])
+        row[10] = 1
+        contradictory_cycle_class["vif_rows"][0] = tuple(row)
+
+        for tables in (
+            bad_mode,
+            duplicate,
+            missing_extent,
+            bad_five_bit,
+            bad_remaining_zero,
+            bad_remaining_large,
+            contradictory_cycle_class,
+        ):
             with self.assertRaises(validator.ScenePartValidationError):
                 validator.parse_part(_encode(tables))
+
+        for cycle_cl, cycle_wl, cycle_class in (
+            (1, 1, 0),
+            (1, 2, 1),
+            (2, 1, 2),
+            (1, 0, 1),
+        ):
+            valid_cycle = _tables()
+            row = list(valid_cycle["vif_rows"][0])
+            row[8] = cycle_cl
+            row[9] = cycle_wl
+            row[10] = cycle_class
+            valid_cycle["vif_rows"][0] = tuple(row)
+            validator.parse_part(_encode(valid_cycle))
+
+        maximum_remaining = _tables()
+        row = list(maximum_remaining["vif_rows"][0])
+        row[4] = 256
+        maximum_remaining["vif_rows"][0] = tuple(row)
+        validator.parse_part(_encode(maximum_remaining))
 
     def test_draw_order_state_extrema_and_edge_reconciliation(self) -> None:
         invalid_draw = _tables()
@@ -439,6 +523,90 @@ class ScenePartTests(unittest.TestCase):
         self.assertEqual(stdout, "")
         self.assertEqual(stderr, "Private scene trace fragment validation failed.\n")
         self.assertEqual(report_raw, b"")
+
+    def test_partial_private_report_write_is_truncated_best_effort(self) -> None:
+        real_write = validator.os.write
+        write_calls = 0
+
+        def short_then_fail(descriptor: int, raw: object) -> int:
+            nonlocal write_calls
+            write_calls += 1
+            if write_calls == 1:
+                view = memoryview(raw)
+                return real_write(descriptor, view[: max(1, len(view) // 2)])
+            raise OSError("synthetic private report write failure")
+
+        with mock.patch.object(validator.os, "write", side_effect=short_then_fail):
+            result, stdout, stderr, report_raw = _call_main(
+                _encode(_tables()), report=True
+            )
+        self.assertEqual(result, 1)
+        self.assertEqual(stdout, "")
+        self.assertEqual(stderr, "Private scene trace fragment validation failed.\n")
+        self.assertEqual(report_raw, b"")
+
+    def test_malformed_unconsumed_handle_remains_categorical(self) -> None:
+        private_handle_text = "9" * 5_000
+        os.environ[validator.REPORT_HANDLE_ENV] = private_handle_text
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                result = validator.main([])
+        finally:
+            os.environ.pop(validator.REPORT_HANDLE_ENV, None)
+        self.assertEqual(result, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue(), "Private scene trace fragment validation failed.\n"
+        )
+        self.assertNotIn(private_handle_text, stderr.getvalue())
+
+    def test_failed_handle_adoption_closes_raw_handle_once(self) -> None:
+        if os.name != "nt":
+            raise unittest.SkipTest("inherited handle tests require Windows")
+        import msvcrt
+
+        os.environ[validator.INPUT_HANDLE_ENV] = "123"
+        with (
+            mock.patch.object(
+                validator.os,
+                "set_handle_inheritable",
+                side_effect=OSError("synthetic secure failure"),
+            ),
+            mock.patch.object(validator, "_close_windows_handle") as close_handle,
+            self.assertRaises(OSError),
+        ):
+            validator._take_inherited_handle(validator.INPUT_HANDLE_ENV, os.O_RDONLY)
+        close_handle.assert_called_once_with(123)
+
+        os.environ[validator.INPUT_HANDLE_ENV] = "123"
+        with (
+            mock.patch.object(validator.os, "set_handle_inheritable"),
+            mock.patch.object(
+                msvcrt,
+                "open_osfhandle",
+                side_effect=OSError("synthetic adoption failure"),
+            ),
+            mock.patch.object(validator, "_close_windows_handle") as close_handle,
+            self.assertRaises(OSError),
+        ):
+            validator._take_inherited_handle(validator.INPUT_HANDLE_ENV, os.O_RDONLY)
+        close_handle.assert_called_once_with(123)
+
+        os.environ[validator.INPUT_HANDLE_ENV] = "123"
+        with (
+            mock.patch.object(validator.os, "set_handle_inheritable"),
+            mock.patch.object(msvcrt, "open_osfhandle", return_value=456),
+            mock.patch.object(validator, "_close_windows_handle") as close_handle,
+        ):
+            self.assertEqual(
+                validator._take_inherited_handle(
+                    validator.INPUT_HANDLE_ENV, os.O_RDONLY
+                ),
+                456,
+            )
+        close_handle.assert_not_called()
 
     def test_private_report_hard_caps_and_argument_privacy(self) -> None:
         parsed = validator.parse_part(_encode(_tables()))
