@@ -300,6 +300,54 @@ class ScenePartTests(unittest.TestCase):
             ):
                 validator.parse_part(bytes(raw))
 
+    def test_every_count_ceiling_accepts_the_exact_boundary_value(self) -> None:
+        # Companion to the test above: a declared count equal to (not one past)
+        # a table's ceiling must never be rejected by that table's own ceiling
+        # check ("{name} count exceeds its ceiling"). The fixture still only
+        # carries 1-2 real rows per table, so parsing the declared boundary
+        # count legitimately fails later (byte reconciliation, or the frame
+        # count mismatch for the frames table specifically) -- that failure is
+        # expected and is not what this test is about. What must never happen
+        # is the ceiling check itself firing for a value that is <= its limit.
+        valid = _encode(_tables())
+        for index, (name, limit) in enumerate(
+            zip(validator.COUNT_NAMES, validator.COUNT_LIMITS, strict=True)
+        ):
+            raw = bytearray(valid)
+            offset = 52 + index * 4
+            raw[offset : offset + 4] = struct.pack("<I", limit)
+            with self.subTest(name=name):
+                try:
+                    validator.parse_part(bytes(raw))
+                except validator.ScenePartValidationError as error:
+                    self.assertNotIn(
+                        "count exceeds its ceiling",
+                        str(error),
+                        f"{name}'s ceiling check rejected its own boundary value {limit}",
+                    )
+
+    def test_output_byte_ceiling_is_strictly_greater_than(self) -> None:
+        # MAX_PART_BYTES itself must accept a fragment of exactly that size
+        # (rejecting only later, for an unrelated structural reason) and
+        # reject only a fragment one byte past it, with a distinguishable
+        # message either way.
+        with self.assertRaises(validator.ScenePartValidationError) as over_limit:
+            validator.parse_part(b"\x00" * (validator.MAX_PART_BYTES + 1))
+        self.assertIn("size is outside its bound", str(over_limit.exception))
+
+        try:
+            validator.parse_part(b"\x00" * validator.MAX_PART_BYTES)
+        except validator.ScenePartValidationError as error:
+            self.assertNotIn(
+                "size is outside its bound",
+                str(error),
+                "the byte-size ceiling rejected an exactly-at-limit fragment",
+            )
+
+        with self.assertRaises(validator.ScenePartValidationError) as empty:
+            validator.parse_part(b"")
+        self.assertIn("size is outside its bound", str(empty.exception))
+
     def test_descriptor_and_observation_reconciliation(self) -> None:
         mutations = []
 

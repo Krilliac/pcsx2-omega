@@ -27,6 +27,25 @@ def function_body(source: str, signature: str, next_signature: str | None) -> st
     return source[start:end]
 
 
+def extract_constexpr_int(source: str, type_keyword: str, name: str) -> int:
+    """Extract a `constexpr <type_keyword> <name> = <literal>;` value.
+
+    The literal may be a bare integer or a `*`-separated chain of integer
+    literals (e.g. `16 * 1024 * 1024`); no eval() is used.
+    """
+
+    pattern = rf"constexpr {re.escape(type_keyword)} {re.escape(name)} = ([0-9 \t*]+);"
+    match = re.search(pattern, source)
+    if match is None:
+        raise RuntimeError(
+            f"scene producer constant {type_keyword} {name} not found in expected form"
+        )
+    value = 1
+    for factor in match.group(1).split("*"):
+        value *= int(factor.strip())
+    return value
+
+
 def load_private_part_validator(root: Path):
     path = root / "tools" / "validate_omega_scene_private_part.py"
     specification = importlib.util.spec_from_file_location(
@@ -214,6 +233,48 @@ def verify_private_part_wire_layout(root: Path, service: str, model_header: str)
     # MAX_FIXED_OUTPUT_BYTES deliberately reserves 196 bytes per draw.  It is a
     # conservative whole-output ceiling, not the serialized DrawSummary width.
     require(service, "MAX_DRAWS * 196ULL", "scene conservative output bound")
+
+    # Mechanically reconcile every hard ceiling instead of trusting two
+    # independently hand-maintained literals to stay in sync (see
+    # OmegaSceneTrace.md, "Hard ceilings are ...").
+    ceiling_names_and_python_values = (
+        ("MAX_FRAMES", "u32", validator.MAX_FRAMES),
+        ("MAX_SPANS", "u32", validator.MAX_SPANS),
+        ("MAX_SITES", "u32", validator.MAX_SITES),
+        ("MAX_RECORDS", "u32", validator.MAX_RECORDS),
+        ("MAX_CAMERA_COMPONENTS", "u32", validator.MAX_CAMERA_COMPONENTS),
+        ("MAX_INL_ROWS", "u32", validator.MAX_INL_ROWS),
+        ("MAX_VIF_ROWS", "u32", validator.MAX_VIF_ROWS),
+        ("MAX_DRAWS", "u32", validator.MAX_DRAWS),
+        ("MAX_EDGES", "u32", validator.MAX_EDGES),
+        ("MAX_GS_STATE_KEYS", "u32", validator.MAX_GS_STATES),
+    )
+    for cpp_name, type_keyword, python_value in ceiling_names_and_python_values:
+        cpp_value = extract_constexpr_int(service, type_keyword, cpp_name)
+        if cpp_value != python_value:
+            raise RuntimeError(
+                f"scene ceiling drifted: producer {cpp_name}={cpp_value} "
+                f"vs validator={python_value}"
+            )
+
+    cpp_output_bytes = extract_constexpr_int(service, "size_t", "MAX_OUTPUT_BYTES")
+    if cpp_output_bytes != validator.MAX_PART_BYTES:
+        raise RuntimeError(
+            f"scene output byte ceiling drifted: producer MAX_OUTPUT_BYTES="
+            f"{cpp_output_bytes} vs validator MAX_PART_BYTES={validator.MAX_PART_BYTES}"
+        )
+
+    # vif_destination_extents has no separate ceiling field on the producer
+    # side; it deliberately shares MAX_VIF_ROWS (see OmegaSceneTraceModel.cpp
+    # InternVifDestinationExtent and OmegaSceneTrace.md's "Flat span/site/
+    # record model" section). The validator names it separately, so pin the
+    # two together explicitly rather than leaving it a coincidence.
+    vif_rows_value = extract_constexpr_int(service, "u32", "MAX_VIF_ROWS")
+    if validator.MAX_VIF_DESTINATION_EXTENTS != vif_rows_value:
+        raise RuntimeError(
+            "scene MAX_VIF_DESTINATION_EXTENTS no longer matches the producer's "
+            "MAX_VIF_ROWS-derived ceiling"
+        )
 
 
 def verify(root: Path) -> None:
