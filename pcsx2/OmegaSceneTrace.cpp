@@ -28,7 +28,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -233,7 +232,15 @@ namespace OmegaSceneTrace
 			bool gs_submission_open = false;
 			u32 gs_submission_tag = 0;
 			std::vector<u32> private_vertex_tags;
-			std::set<u64> private_draw_vertices;
+			// Preallocated, allocation-free replacement for a per-draw unique-vertex
+			// set. Indexed by the same (buffer, index) slot as private_vertex_tags;
+			// a slot is "already in the current draw" iff it holds the live
+			// private_draw_generation value. Avoids a heap allocation on every GS
+			// primitive (the prior std::set implementation allocated a node on every
+			// first-seen vertex, and a temporary set on every single call).
+			std::vector<u32> private_draw_vertex_generation;
+			u32 private_draw_generation = 1;
+			bool private_draw_has_content = false;
 		};
 
 		std::mutex s_mutex;
@@ -552,6 +559,10 @@ namespace OmegaSceneTrace
 		{
 			s_state.private_vertex_tags.assign(
 				static_cast<size_t>(MAX_GS_VERTEX_BUFFERS) * MAX_GS_VERTEX_INDICES, 0);
+			s_state.private_draw_vertex_generation.assign(
+				static_cast<size_t>(MAX_GS_VERTEX_BUFFERS) * MAX_GS_VERTEX_INDICES, 0);
+			s_state.private_draw_generation = 1;
+			s_state.private_draw_has_content = false;
 			Limits limits;
 			limits.frames = s_state.maximum_frames;
 			limits.spans = MAX_SPANS;
@@ -1092,7 +1103,12 @@ namespace OmegaSceneTrace
 			SecureWipeMemory(s_state.private_vertex_tags.data(),
 				s_state.private_vertex_tags.size() * sizeof(s_state.private_vertex_tags.front()));
 			s_state.private_vertex_tags.clear();
-			s_state.private_draw_vertices.clear();
+			SecureWipeMemory(s_state.private_draw_vertex_generation.data(),
+				s_state.private_draw_vertex_generation.size() *
+					sizeof(s_state.private_draw_vertex_generation.front()));
+			s_state.private_draw_vertex_generation.clear();
+			s_state.private_draw_generation = 0;
+			s_state.private_draw_has_content = false;
 			std::fill(s_state.failure_reason.begin(), s_state.failure_reason.end(), '\0');
 			s_state.model.reset();
 			State finalized;
@@ -1758,10 +1774,28 @@ namespace OmegaSceneTrace
 			}
 			else
 			{
-				std::set<u32> sample_vertices;
+				// sample.index_count is bounded to private_referenced_vertices.size()
+				// (checked above), which is exactly MAX_PRIMITIVE_INDEX_COUNT (3), so
+				// a fixed-capacity linear scan is both allocation-free and cheaper
+				// than a std::set for this size.
+				std::array<u32, MAX_PRIMITIVE_INDEX_COUNT> local_unique_vertices{};
+				u32 local_unique_count = 0;
 				for (u32 index = 0; index < sample.index_count; index++)
-					sample_vertices.insert(sample.private_referenced_vertices[index]);
-				if (sample_vertices.size() != sample.unique_referenced_vertex_count)
+				{
+					const u32 value = sample.private_referenced_vertices[index];
+					bool already_seen = false;
+					for (u32 scan = 0; scan < local_unique_count; scan++)
+					{
+						if (local_unique_vertices[scan] == value)
+						{
+							already_seen = true;
+							break;
+						}
+					}
+					if (!already_seen)
+						local_unique_vertices[local_unique_count++] = value;
+				}
+				if (local_unique_count != sample.unique_referenced_vertex_count)
 				{
 					FailLocked("invalid_primitive_sample",
 						"A GS primitive sample reported an inconsistent local unique-reference count.");
@@ -1781,7 +1815,8 @@ namespace OmegaSceneTrace
 					const size_t slot = static_cast<size_t>(sample.private_vertex_buffer_index) *
 						MAX_GS_VERTEX_INDICES + private_vertex_index;
 					if (private_vertex_index >= MAX_GS_VERTEX_INDICES ||
-						s_state.private_vertex_tags.size() <= slot || s_state.private_vertex_tags[slot] == 0)
+						s_state.private_vertex_tags.size() <= slot || s_state.private_vertex_tags[slot] == 0 ||
+						s_state.private_draw_vertex_generation.size() != s_state.private_vertex_tags.size())
 					{
 						FailLocked("missing_gs_vertex_tag", "A completed GS primitive referenced an untagged vertex.");
 						request_shutdown = true;
@@ -1795,10 +1830,14 @@ namespace OmegaSceneTrace
 						break;
 					}
 					model_sample.contributor_tags[index] = RecordId{contributor_tag & RECORD_TAG_MASK};
-					const u64 private_vertex_key =
-						(static_cast<u64>(sample.private_vertex_buffer_index) << 32) | private_vertex_index;
-					model_sample.newly_unique_referenced_vertices +=
-						s_state.private_draw_vertices.insert(private_vertex_key).second ? 1U : 0U;
+					// Preallocated generation-tagged membership check in place of a
+					// per-draw std::set<u64>: slot is "already in this draw" iff it
+					// already carries the live generation stamp. Zero heap traffic.
+					const bool already_in_draw =
+						s_state.private_draw_vertex_generation[slot] == s_state.private_draw_generation;
+					if (!already_in_draw)
+						s_state.private_draw_vertex_generation[slot] = s_state.private_draw_generation;
+					model_sample.newly_unique_referenced_vertices += already_in_draw ? 0U : 1U;
 				}
 				model_sample.extrema.x = {
 					true, static_cast<double>(sample.minimum_x), static_cast<double>(sample.maximum_x)};
@@ -1819,10 +1858,17 @@ namespace OmegaSceneTrace
 					model_sample.extrema.texture_first = {true, sample.minimum_s, sample.maximum_s};
 					model_sample.extrema.texture_second = {true, sample.minimum_t, sample.maximum_t};
 				}
-				if (!request_shutdown && !s_state.model->AccumulatePrimitive(model_sample))
+				if (!request_shutdown)
 				{
-					FailLocked("model_primitive_rejected", "The scene model rejected a derived GS primitive sample.");
-					request_shutdown = true;
+					if (!s_state.model->AccumulatePrimitive(model_sample))
+					{
+						FailLocked("model_primitive_rejected", "The scene model rejected a derived GS primitive sample.");
+						request_shutdown = true;
+					}
+					else
+					{
+						s_state.private_draw_has_content = true;
+					}
 				}
 			}
 		}
@@ -1847,7 +1893,10 @@ namespace OmegaSceneTrace
 				FailLocked("model_draw_rejected", "The scene model rejected a derived GS draw summary.");
 				request_shutdown = true;
 			}
-				s_state.private_draw_vertices.clear();
+			// Advancing the generation retires every private_draw_vertex_generation
+			// entry written for this draw in O(1), with no array clear/reallocation.
+			s_state.private_draw_generation++;
+			s_state.private_draw_has_content = false;
 		}
 		if (request_shutdown)
 			RequestShutdown();
@@ -1859,7 +1908,7 @@ namespace OmegaSceneTrace
 			return false;
 		std::lock_guard lock(s_mutex);
 		return (s_state.phase == Phase::Armed || s_state.phase == Phase::CpuClosed) &&
-		       !s_state.private_draw_vertices.empty();
+		       s_state.private_draw_has_content;
 	}
 
 	void OnGsVSync()
@@ -1871,7 +1920,7 @@ namespace OmegaSceneTrace
 			std::lock_guard lock(s_mutex);
 			if (s_state.phase != Phase::Armed && s_state.phase != Phase::CpuClosed)
 				return;
-			if (!s_state.private_draw_vertices.empty())
+			if (s_state.private_draw_has_content)
 			{
 				FailLocked("pending_draw_at_vsync", "A derived GS draw remained pending after the VSYNC flush.");
 				request_shutdown = true;
@@ -1930,7 +1979,7 @@ namespace OmegaSceneTrace
 			s_state.gs_submission_open = false;
 			s_state.gs_submission_tag = 0;
 		}
-		if (s_state.phase != Phase::Failed && (!s_state.private_draw_vertices.empty() ||
+		if (s_state.phase != Phase::Failed && (s_state.private_draw_has_content ||
 												  !ValidateRuntimeLocked(true) || !s_state.model->CloseGs()))
 		{
 			if (s_state.phase != Phase::Failed)

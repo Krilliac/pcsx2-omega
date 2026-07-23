@@ -225,6 +225,36 @@ namespace OmegaSceneTraceModel
 			private_camera_components.reserve(limits.camera_components);
 			private_vif_destination_extents.reserve(limits.vif_rows);
 			private_gs_state_keys.reserve(limits.gs_state_keys);
+
+			// The public result tables are appended from CPU- and GS-thread hot
+			// hooks (ObserveInl, ObserveVifMetadata, AccumulatePrimitive, ...).
+			// Reserving each to its hard ceiling up front removes the growth
+			// reallocation from those hot paths; every ceiling used here is the
+			// same one CheckNewIdCapacity/the explicit size checks already
+			// enforce below, so no table can ever grow past its reservation.
+			frames.reserve(limits.frames);
+			spans.reserve(limits.spans);
+			ee_sites.reserve(limits.ee_sites);
+			records.reserve(limits.records);
+			camera_components.reserve(limits.camera_components);
+			// Destination extents share the VIF-row ceiling (see
+			// InternVifDestinationExtent): each useful extent occurs in at least
+			// one row, so vif_rows is already its tightest known upper bound.
+			vif_destination_extents.reserve(limits.vif_rows);
+			inl_rows.reserve(limits.inl_rows);
+			vif_rows.reserve(limits.vif_rows);
+			// Camera samples are deduplicated per (frame, component) pair, so
+			// their count can never exceed this product regardless of how many
+			// ObserveCamera calls occur; MAX_FIXED_OUTPUT_BYTES already prices
+			// the wire format against this same bound.
+			camera_samples.reserve(limits.frames * limits.camera_components);
+			gs_state_keys.reserve(limits.gs_state_keys);
+			draws.reserve(limits.draws);
+			edges.reserve(limits.edges);
+			// Bounded by the same edges ceiling AccumulatePrimitive/FinalizeGsDraw
+			// already enforce against pending_contributors before it can grow
+			// further (it drains into edges on every successful draw finalize).
+			pending_contributors.reserve(limits.edges);
 		}
 
 		~Impl()
