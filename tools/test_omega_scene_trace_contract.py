@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import sys
 from pathlib import Path
 
@@ -25,10 +26,190 @@ def function_body(source: str, signature: str, next_signature: str | None) -> st
     return source[start:end]
 
 
+def load_private_part_validator(root: Path):
+    path = root / "tools" / "validate_omega_scene_private_part.py"
+    specification = importlib.util.spec_from_file_location(
+        "validate_omega_scene_private_part_contract", path
+    )
+    if specification is None or specification.loader is None:
+        raise RuntimeError("private scene-part validator could not be loaded")
+    module = importlib.util.module_from_spec(specification)
+    specification.loader.exec_module(module)
+    return module
+
+
+def verify_private_part_wire_layout(root: Path, service: str, model_header: str) -> None:
+    """Mechanically keep the private validator aligned with the C++ serializer."""
+
+    validator = load_private_part_validator(root)
+    expected_count_names = (
+        "frames",
+        "spans",
+        "sites",
+        "records",
+        "camera_components",
+        "vif_destination_extents",
+        "inl_rows",
+        "vif_rows",
+        "camera_samples",
+        "gs_states",
+        "draws",
+        "edges",
+    )
+    if validator.PART_MAGIC != b"OMEGASCNPART0001" or validator.PART_VERSION != 1:
+        raise RuntimeError("private validator fragment identity drifted")
+    if validator.COUNT_NAMES != expected_count_names:
+        raise RuntimeError("private validator count order drifted")
+    if validator.FIXED_HEADER_BYTES != 100:
+        raise RuntimeError("private validator fixed header is not 100 bytes")
+
+    serializer = function_body(
+        service, "bool SerializeModelLocked", "bool WriteRetainedOutputHandle"
+    )
+    count_accessors = (
+        "model.Frames()",
+        "model.Spans()",
+        "model.EeSites()",
+        "model.Records()",
+        "model.CameraComponents()",
+        "model.VifDestinationExtents()",
+        "model.InlRows()",
+        "model.VifRows()",
+        "model.CameraSamples()",
+        "model.GsStateKeys()",
+        "model.Draws()",
+        "model.Edges()",
+    )
+    count_block = serializer[
+        : require(serializer, "for (const FrameDescriptor& row", "scene serializer")
+    ]
+    previous = -1
+    for accessor in count_accessors:
+        position = require(
+            count_block, f"AppendCount(output, {accessor})", "scene count order"
+        )
+        if position <= previous:
+            raise RuntimeError("scene serializer count order drifted")
+        previous = position
+
+    loop_markers = (
+        "for (const FrameDescriptor& row : model.Frames())",
+        "for (const SpanDescriptor& row : model.Spans())",
+        "for (const EeSiteDescriptor& row : model.EeSites())",
+        "for (const RecordDescriptor& row : model.Records())",
+        "for (const CameraComponentDescriptor& row : model.CameraComponents())",
+        "for (const VifDestinationExtentDescriptor& row : model.VifDestinationExtents())",
+        "for (const InlObservationRow& row : model.InlRows())",
+        "for (const VifMetadataRow& row : model.VifRows())",
+        "for (const CameraSample& row : model.CameraSamples())",
+        "for (const GsStateDescriptor& row : model.GsStateKeys())",
+        "for (const DrawSummary& row : model.Draws())",
+        "for (const MembershipEdge& row : model.Edges())",
+    )
+    loop_positions = [
+        require(serializer, marker, "scene table order") for marker in loop_markers
+    ]
+    if loop_positions != sorted(loop_positions) or len(set(loop_positions)) != len(
+        loop_positions
+    ):
+        raise RuntimeError("scene serializer table order drifted")
+    table_blocks = [
+        serializer[
+            loop_positions[index] : (
+                loop_positions[index + 1]
+                if index + 1 < len(loop_positions)
+                else len(serializer)
+            )
+        ]
+        for index in range(len(loop_positions))
+    ]
+
+    # Source-level append counts independently derive all fixed row widths.
+    expected_append_calls = (
+        (1, 0, 0),
+        (1, 0, 0),
+        (3, 0, 0),
+        (3, 0, 0),
+        (1, 0, 0),
+        (1, 0, 0),
+        (5, 1, 0),
+        (9, 1, 6),
+        (3, 0, 0),
+        (1, 0, 0),
+        (3, 3, 1),
+        (2, 0, 0),
+    )
+    for name, block, expected in zip(
+        expected_count_names, table_blocks, expected_append_calls, strict=True
+    ):
+        actual = (
+            block.count("AppendU32(output"),
+            block.count("AppendU64(output"),
+            block.count("AppendU8(output"),
+        )
+        if actual != expected:
+            raise RuntimeError(
+                f"scene serializer {name} append structure drifted: {actual}"
+            )
+
+    append_range = function_body(service, "bool AppendRange", "bool AppendExtrema")
+    append_extrema = function_body(service, "bool AppendExtrema", "template <typename T>")
+    if (
+        append_range.count("AppendU8(output") != 1
+        or append_range.count("AppendDouble(output") != 2
+        or append_extrema.count("AppendU8(output") != 1
+        or append_extrema.count("AppendRange(output") != 6
+    ):
+        raise RuntimeError("scene extrema serializer layout drifted")
+
+    primitive_enum = function_body(
+        model_header, "enum class PrimitiveKind", "inline constexpr std::size_t"
+    )
+    primitive_markers = (
+        "Point,",
+        "Line,",
+        "LineStrip,",
+        "Triangle,",
+        "TriangleStrip,",
+        "TriangleFan,",
+        "Sprite,",
+    )
+    primitive_positions = [
+        require(primitive_enum, marker, "scene primitive enum")
+        for marker in primitive_markers
+    ]
+    if primitive_positions != sorted(primitive_positions):
+        raise RuntimeError("scene primitive enum order drifted")
+
+    extrema_bytes = 1 + 6 * (1 + 2 * 8)
+    producer_row_widths = (
+        4,
+        4,
+        12,
+        12,
+        4,
+        4,
+        28,
+        50,
+        12,
+        4,
+        3 * 4 + 1 + 2 * 8 + len(primitive_markers) * 8 + extrema_bytes,
+        8,
+    )
+    if producer_row_widths[-2] != 188:
+        raise RuntimeError("scene draw wire width derivation is not 188 bytes")
+    if validator.ROW_WIDTHS != producer_row_widths or validator.DRAW_BYTES != 188:
+        raise RuntimeError("private validator row widths disagree with the producer")
+    # MAX_FIXED_OUTPUT_BYTES deliberately reserves 196 bytes per draw.  It is a
+    # conservative whole-output ceiling, not the serialized DrawSummary width.
+    require(service, "MAX_DRAWS * 196ULL", "scene conservative output bound")
+
+
 def verify(root: Path) -> None:
     pcsx2 = root / "pcsx2"
     header = (pcsx2 / "OmegaSceneTrace.h").read_text(encoding="utf-8")
     service = (pcsx2 / "OmegaSceneTrace.cpp").read_text(encoding="utf-8")
+    model_header = (pcsx2 / "OmegaSceneTraceModel.h").read_text(encoding="utf-8")
     cmake = (pcsx2 / "CMakeLists.txt").read_text(encoding="utf-8")
     vcxproj = (pcsx2 / "pcsx2.vcxproj").read_text(encoding="utf-8")
     vcxproj_filters = (pcsx2 / "pcsx2.vcxproj.filters").read_text(encoding="utf-8")
@@ -42,6 +223,8 @@ def verify(root: Path) -> None:
     mtgs = (pcsx2 / "MTGS.cpp").read_text(encoding="utf-8")
     gs_state = (pcsx2 / "GS" / "GSState.cpp").read_text(encoding="utf-8")
     gs = (pcsx2 / "GS" / "GS.cpp").read_text(encoding="utf-8")
+
+    verify_private_part_wire_layout(root, service, model_header)
 
     for marker in (
         "IsCpuArmed()",
