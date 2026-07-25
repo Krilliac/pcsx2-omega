@@ -2996,6 +2996,7 @@ void VMManager::Internal::VSyncOnCPUThread()
 	Achievements::FrameUpdate();
 
 	PollDiscordPresence();
+	GSDumpScheduler::OnVSync();
 	OmegaSceneTrace::OnCpuVSync();
 	OmegaFrontendTrace::OnVSync();
 	OmegaVumReadTrace::OnVSync();
