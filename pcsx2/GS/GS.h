@@ -111,6 +111,9 @@ namespace GSDumpScheduler
 
 	/// [CPU thread] Advances the frame counter and queues any dump due this frame.
 	void OnVSync();
+
+	/// Returns true when any headless CLI GS dump option (including -gsdumpdir) was configured.
+	bool IsConfigured();
 } // namespace GSDumpScheduler
 
 bool GSBeginCapture(std::string filename);

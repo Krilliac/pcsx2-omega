@@ -3,12 +3,14 @@
 #include "OmegaGdbServer.h"
 
 #include "Common.h"
+#include "GS/GS.h"
 #include "GSDumpReplayer.h"
 #include "Host.h"
 #include "OmegaFrontendTrace.h"
 #include "OmegaGdbCall.h"
 #include "OmegaGdbLink.h"
 #include "OmegaGdbRSP.h"
+#include "OmegaSceneTrace.h"
 #include "OmegaVumReadTrace.h"
 #include "VMManager.h"
 
@@ -190,7 +192,9 @@ namespace OmegaGdbServer
 		bool TraceModeConflicts()
 		{
 			return OmegaFrontendTrace::IsRequested() || OmegaFrontendTrace::IsArmed() ||
-			       OmegaVumReadTrace::IsRequested() || OmegaVumReadTrace::IsArmed();
+			       OmegaVumReadTrace::IsRequested() || OmegaVumReadTrace::IsArmed() ||
+			       OmegaSceneTrace::IsRequested() || OmegaSceneTrace::IsCpuArmed() ||
+			       OmegaSceneTrace::IsGsArmed() || GSDumpScheduler::IsConfigured();
 		}
 
 		bool ParsePort(u16* port)

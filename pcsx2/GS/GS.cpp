@@ -657,6 +657,11 @@ void GSDumpScheduler::OnVSync()
 	MTGS::RunOnGSThread([path = std::move(path), dump_frames]() { GSQueueSnapshot(path, dump_frames); });
 }
 
+bool GSDumpScheduler::IsConfigured()
+{
+	return IsActive() || !s_directory.empty();
+}
+
 bool GSBeginCapture(std::string filename)
 {
 	if (g_gs_renderer)
