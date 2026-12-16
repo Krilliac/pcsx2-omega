@@ -662,6 +662,18 @@ bool GSDumpScheduler::IsConfigured()
 	return IsActive() || !s_directory.empty();
 }
 
+void GSDumpScheduler::Reset()
+{
+	s_scheduled.clear();
+	s_directory.clear();
+	s_interval = 0;
+	s_stop_frame = 0;
+	s_has_stop_frame = false;
+	s_frame_number = 0;
+	s_next_free_frame = 0;
+	s_shutdown_requested = false;
+}
+
 bool GSBeginCapture(std::string filename)
 {
 	if (g_gs_renderer)

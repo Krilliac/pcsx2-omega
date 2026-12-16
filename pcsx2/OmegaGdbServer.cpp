@@ -35,7 +35,6 @@
 #include <set>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -76,7 +75,7 @@ namespace OmegaGdbServer
 
 		using PendingCpuCall = OmegaGdbCall::PendingCall<CpuResult>;
 
-		std::thread s_thread;
+		Threading::Thread s_thread;
 		std::atomic_bool s_enabled{false};
 		std::atomic_bool s_stop{true};
 		// Only the socket thread ever acquires this, and every call it starts is
@@ -1051,7 +1050,7 @@ namespace OmegaGdbServer
 			Console.Error("[OmegaGdbServer] OMEGA_GDB_RSP_PORT must be a decimal port from 1 through 65535.");
 			return false;
 		}
-		if (!s_stop.load(std::memory_order_acquire) || s_thread.joinable())
+		if (!s_stop.load(std::memory_order_acquire) || s_thread.Joinable())
 		{
 			Console.Error("[OmegaGdbServer] Refusing to start a duplicate endpoint.");
 			return false;
@@ -1083,11 +1082,7 @@ namespace OmegaGdbServer
 			return false;
 		}
 
-		try
-		{
-			s_thread = std::thread(&MainLoop);
-		}
-		catch (...)
+		if (!s_thread.Start(&MainLoop))
 		{
 			s_stop.store(true, std::memory_order_release);
 			// Ownership never reached the socket thread, so this thread is still the
@@ -1113,7 +1108,7 @@ namespace OmegaGdbServer
 
 	void Shutdown()
 	{
-		if (!s_enabled.exchange(false, std::memory_order_acq_rel) && !s_thread.joinable())
+		if (!s_enabled.exchange(false, std::memory_order_acq_rel) && !s_thread.Joinable())
 			return;
 
 		s_vm_epoch.fetch_add(1, std::memory_order_acq_rel);
@@ -1123,8 +1118,8 @@ namespace OmegaGdbServer
 		// unblocks its client through the publication and notices the stop within one
 		// bounded listener poll, then closes both handles itself on the way out.
 		InvalidateCurrentGeneration();
-		if (s_thread.joinable())
-			s_thread.join();
+		if (s_thread.Joinable())
+			s_thread.Join();
 
 		// The socket thread is the only acquirer of the CPU-call slot and it
 		// resolves every call it starts before returning, so the slot has to be

@@ -114,6 +114,9 @@ namespace GSDumpScheduler
 
 	/// Returns true when any headless CLI GS dump option (including -gsdumpdir) was configured.
 	bool IsConfigured();
+
+	/// Clears all scheduled dumps, interval, stop frame, and output directory state.
+	void Reset();
 } // namespace GSDumpScheduler
 
 bool GSBeginCapture(std::string filename);
