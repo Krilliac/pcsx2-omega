@@ -26,6 +26,7 @@
 #include "MTVU.h"
 #include "OmegaFrontendTrace.h"
 #include "OmegaGdbServer.h"
+#include "OmegaSceneTrace.h"
 #include "OmegaVumReadTrace.h"
 #include "PINE.h"
 #include "Patch.h"
@@ -1661,6 +1662,11 @@ VMBootResult VMManager::Initialize(const VMBootParameters& boot_params, Error* e
 		Shutdown(false);
 		return VMBootResult::StartupFailure;
 	}
+	if (!OmegaSceneTrace::RequireArmedAfterBoot())
+	{
+		Shutdown(false);
+		return VMBootResult::StartupFailure;
+	}
 	if (!OmegaGdbServer::StartForVm())
 	{
 		Shutdown(false);
@@ -1684,6 +1690,7 @@ void VMManager::Shutdown(bool save_resume_state)
 	if (THREAD_VU1)
 		vu1Thread.WaitVU();
 	MTGS::WaitGS();
+	OmegaSceneTrace::Shutdown();
 	OmegaFrontendTrace::Shutdown();
 	OmegaVumReadTrace::Shutdown();
 
@@ -1812,6 +1819,7 @@ void VMManager::Reset()
 	OmegaGdbServer::OnVmResetStarted();
 	OmegaVumReadTrace::OnVmResetStarted();
 	OmegaFrontendTrace::OnVmResetStarted();
+	OmegaSceneTrace::OnVmResetStarted();
 
 	vu1Thread.WaitVU();
 	vu1Thread.Reset();
@@ -1936,18 +1944,22 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 	OmegaGdbServer::OnSavestateLoadStarted();
 	OmegaVumReadTrace::OnSavestateLoadStarted();
 	OmegaFrontendTrace::OnSavestateLoadStarted();
+	OmegaSceneTrace::OnSavestateLoadStarted();
 	if (!SaveState_UnzipFromDisk(filename, error))
 	{
 		OmegaVumReadTrace::OnSavestateLoadFailed();
 		OmegaFrontendTrace::OnSavestateLoadFailed();
+		OmegaSceneTrace::OnSavestateLoadFailed();
 		return false;
 	}
 	const bool vum_trace_prepared = OmegaVumReadTrace::PrepareAfterSavestateLoad();
 	const bool frontend_trace_prepared = OmegaFrontendTrace::PrepareAfterSavestateLoad();
-	if (!vum_trace_prepared || !frontend_trace_prepared)
+	const bool scene_trace_prepared = OmegaSceneTrace::PrepareAfterSavestateLoad();
+	if (!vum_trace_prepared || !frontend_trace_prepared || !scene_trace_prepared)
 	{
 		OmegaVumReadTrace::AbortSavestateArm();
 		OmegaFrontendTrace::AbortSavestateArm();
+		OmegaSceneTrace::AbortSavestateArm();
 		Error::SetString(error,
 			"An Omega evidence producer rejected the coordinated savestate arming transaction; see the console diagnostic.");
 		Host::RequestVMShutdown(false, false, false);
@@ -1958,10 +1970,12 @@ bool VMManager::DoLoadState(const char* filename, Error* error)
 	// rejects its prepared state, immediately disarm/fail both before returning to a caller.
 	const bool vum_trace_committed = OmegaVumReadTrace::CommitPreparedArm();
 	const bool frontend_trace_committed = OmegaFrontendTrace::CommitPreparedArm();
-	if (!vum_trace_committed || !frontend_trace_committed)
+	const bool scene_trace_committed = OmegaSceneTrace::CommitPreparedArm();
+	if (!vum_trace_committed || !frontend_trace_committed || !scene_trace_committed)
 	{
 		OmegaVumReadTrace::AbortSavestateArm();
 		OmegaFrontendTrace::AbortSavestateArm();
+		OmegaSceneTrace::AbortSavestateArm();
 		Error::SetString(error,
 			"An Omega evidence producer rejected the coordinated savestate arm commit; see the console diagnostic.");
 		Host::RequestVMShutdown(false, false, false);
@@ -2982,6 +2996,8 @@ void VMManager::Internal::VSyncOnCPUThread()
 	Achievements::FrameUpdate();
 
 	PollDiscordPresence();
+	GSDumpScheduler::OnVSync();
+	OmegaSceneTrace::OnCpuVSync();
 	OmegaFrontendTrace::OnVSync();
 	OmegaVumReadTrace::OnVSync();
 }

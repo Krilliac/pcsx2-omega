@@ -2,6 +2,7 @@ add_pcsx2_test(core_test
 	omega_gdb_call_tests.cpp
 	omega_gdb_link_tests.cpp
 	omega_gdb_rsp_tests.cpp
+	omega_scene_trace_model_tests.cpp
 	patch_tests.cpp
 	MockMemoryInterface.h
 	StubHost.cpp

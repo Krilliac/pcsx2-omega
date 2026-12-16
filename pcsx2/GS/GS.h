@@ -76,6 +76,49 @@ std::string GSGetBaseSnapshotFilename();
 std::string GSGetBaseVideoFilename();
 void GSQueueSnapshot(const std::string& path, u32 gsdump_frames = 0);
 void GSStopGSDump();
+
+/// Scheduled, non-interactive GS dumping.
+///
+/// Drives GSQueueSnapshot() from the emulated frame counter instead of the GSDumpSingleFrame /
+/// GSDumpMultiFrame hotkeys, so a capture run can be taken at known frames with nobody at the
+/// keyboard. Configured from the command line (see the -gsdump* options in pcsx2-qt); when nothing
+/// is scheduled this is inert and the hotkeys behave exactly as before.
+///
+/// Frame numbering starts at zero on the first emulated vsync of the VM, which for a
+/// -statefile boot is the first frame after the save state has been loaded.
+namespace GSDumpScheduler
+{
+	/// Schedules single-frame dumps at a comma-separated list of absolute frame numbers,
+	/// e.g. "100,220,340". Returns false if the specification is malformed.
+	bool AddFrames(const std::string_view spec);
+
+	/// Schedules multi-frame dumps spanning a comma-separated list of inclusive frame ranges,
+	/// e.g. "100-140,300-310". Returns false if the specification is malformed.
+	bool AddRanges(const std::string_view spec);
+
+	/// Schedules a single-frame dump every @a interval frames, starting at frame zero.
+	void SetInterval(u32 interval);
+
+	/// Shuts the VM down once @a frame is reached, after any in-flight dump has been closed.
+	/// With -batch/-nogui this ends the process, making a capture run a single command.
+	void SetStopFrame(u32 frame);
+
+	/// Sets the directory scheduled dumps are written to. Defaults to the snapshots folder.
+	void SetOutputDirectory(std::string directory);
+
+	/// Returns true if anything has been scheduled.
+	bool IsActive();
+
+	/// [CPU thread] Advances the frame counter and queues any dump due this frame.
+	void OnVSync();
+
+	/// Returns true when any headless CLI GS dump option (including -gsdumpdir) was configured.
+	bool IsConfigured();
+
+	/// Clears all scheduled dumps, interval, stop frame, and output directory state.
+	void Reset();
+} // namespace GSDumpScheduler
+
 bool GSBeginCapture(std::string filename);
 void GSEndCapture();
 void GSPresentCurrentFrame();

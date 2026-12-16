@@ -143,3 +143,7 @@ CMakeSettings.json
 /ci-artifacts/
 /out/
 /.cache/
+
+# Scratch datapath used by headless -gsdump* capture runs.
+/.omega-capture-data/
+/.omega-capture-out/

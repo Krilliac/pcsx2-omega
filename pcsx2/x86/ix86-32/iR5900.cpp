@@ -9,6 +9,7 @@
 #include "Host.h"
 #include "Memory.h"
 #include "OmegaFrontendTrace.h"
+#include "OmegaSceneTrace.h"
 #include "OmegaVumReadTrace.h"
 #include "Patch.h"
 #include "R3000A.h"
@@ -1593,15 +1594,20 @@ void dynarecMemcheck(size_t i)
 	recExitExecution();
 }
 
-static void omegaTraceEeLoad(const u32 standardized_address, const u32 packed_tokens)
+static void omegaTraceEeLoad(const u32 standardized_address, const u64 packed_tokens)
 {
-	constexpr u32 vum_token_mask = (1U << 17) - 1U;
-	const u32 vum_token = packed_tokens & vum_token_mask;
-	const u32 frontend_token = packed_tokens >> 17;
+	constexpr u64 vum_token_mask = (1ULL << 17) - 1ULL;
+	constexpr u64 frontend_token_mask = (1ULL << 15) - 1ULL;
+	constexpr u64 scene_token_mask = (1ULL << 10) - 1ULL;
+	const u32 vum_token = static_cast<u32>(packed_tokens & vum_token_mask);
+	const u32 frontend_token = static_cast<u32>((packed_tokens >> 17) & frontend_token_mask);
+	const u32 scene_token = static_cast<u32>((packed_tokens >> 32) & scene_token_mask);
 	if (vum_token != 0)
 		OmegaVumReadTrace::OnEeLoad(standardized_address, vum_token);
 	if (frontend_token != 0)
 		OmegaFrontendTrace::OnEeLoad(standardized_address, frontend_token);
+	if (scene_token != 0)
+		OmegaSceneTrace::OnEeAccess(standardized_address, scene_token);
 }
 
 void recMemcheck(u32 op, u32 bits, bool store, u32 site_pc)
@@ -1610,6 +1616,8 @@ void recMemcheck(u32 op, u32 bits, bool store, u32 site_pc)
 		OmegaVumReadTrace::RegisterEeLoadSite(site_pc, bits / 8) : 0;
 	const u32 frontend_site_token = OmegaFrontendTrace::IsArmed() ?
 		OmegaFrontendTrace::RegisterEeLoadSite(site_pc, bits / 8, store) : 0;
+	const u32 scene_site_token = OmegaSceneTrace::IsCpuArmed() ?
+		OmegaSceneTrace::RegisterEeAccessSite(site_pc, bits / 8, store) : 0;
 	iFlushCall(FLUSH_EVERYTHING | FLUSH_PC);
 
 	// compute accessed address
@@ -1660,14 +1668,19 @@ void recMemcheck(u32 op, u32 bits, bool store, u32 site_pc)
 		next2.SetTarget();
 	}
 
-	constexpr u32 vum_token_mask = (1U << 17) - 1U;
+	constexpr u64 vum_token_mask = (1ULL << 17) - 1ULL;
+	constexpr u64 frontend_token_mask = (1ULL << 15) - 1ULL;
+	constexpr u64 scene_token_mask = (1ULL << 10) - 1ULL;
 	pxAssert(trace_site_token <= vum_token_mask);
-	pxAssert(frontend_site_token < (1U << 15));
-	const u32 packed_trace_tokens = trace_site_token | (frontend_site_token << 17);
+	pxAssert(frontend_site_token <= frontend_token_mask);
+	pxAssert(scene_site_token <= scene_token_mask);
+	const u64 packed_trace_tokens = static_cast<u64>(trace_site_token) |
+		(static_cast<u64>(frontend_site_token) << 17) |
+		(static_cast<u64>(scene_site_token) << 32);
 	if (packed_trace_tokens != 0)
 	{
-		xMOV(edx, packed_trace_tokens);
-		xFastCall((void*)omegaTraceEeLoad, ecx, edx);
+		xMOV64(xRegister64(edx), packed_trace_tokens);
+		xFastCall((void*)omegaTraceEeLoad, xRegisterLong(ecx), xRegisterLong(edx));
 	}
 }
 
@@ -1695,6 +1708,8 @@ bool encodeMemcheck()
 	{
 		if (OmegaFrontendTrace::IsArmed())
 			OmegaFrontendTrace::OnUnsupportedEeAccess(site_pc);
+		if (OmegaSceneTrace::IsCpuArmed())
+			OmegaSceneTrace::OnUnsupportedEeAccess(site_pc);
 		return true;
 	}
 
@@ -1721,6 +1736,8 @@ bool encodeMemcheck()
 				OmegaVumReadTrace::OnUnsupportedEeLoad();
 			if (OmegaFrontendTrace::IsArmed())
 				OmegaFrontendTrace::OnUnsupportedEeAccess(site_pc);
+			if (OmegaSceneTrace::IsCpuArmed())
+				OmegaSceneTrace::OnUnsupportedEeAccess(site_pc);
 			break;
 	}
 	return true;
@@ -1881,7 +1898,8 @@ void recompileNextInstruction(bool delayslot, bool swapped_delay_slot)
 			return;
 		}
 	}
-	if (delayslot && (OmegaVumReadTrace::IsArmed() || OmegaFrontendTrace::IsArmed()))
+	if (delayslot &&
+		(OmegaVumReadTrace::IsArmed() || OmegaFrontendTrace::IsArmed() || OmegaSceneTrace::IsCpuArmed()))
 		encodeMemcheck();
 	// Check for NOP
 	if (cpuRegs.code == 0x00000000)

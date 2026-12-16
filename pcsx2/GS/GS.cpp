@@ -16,6 +16,7 @@
 #include "Host.h"
 #include "Input/InputManager.h"
 #include "MTGS.h"
+#include "OmegaSceneTrace.h"
 #include "pcsx2/GS.h"
 #include "GS/Renderers/Null/GSRendererNull.h"
 #include "GS/Renderers/HW/GSRendererHW.h"
@@ -450,6 +451,13 @@ void GSvsync(u32 field, bool registers_written)
 	// Do not move the flush into the VSync() method. It's here because EE transfers
 	// get cleared in HW VSync, and may be needed for a buffered draw (FFX FMVs).
 	g_gs_renderer->Flush(GSState::VSYNC);
+	// The normal VSYNC path may deliberately retain an offscreen draw. During
+	// bounded scene research, force only such an observed pending draw through
+	// the renderer-neutral flush boundary so its anonymous frame attribution is
+	// complete before the producer closes this GS frame.
+	if (OmegaSceneTrace::NeedsGsBoundaryFlush())
+		g_gs_renderer->Flush(GSState::UNKNOWN);
+	OmegaSceneTrace::OnGsVSync();
 	g_gs_renderer->VSync(field, registers_written, g_gs_renderer->IsIdleFrame());
 }
 
@@ -489,6 +497,181 @@ void GSStopGSDump()
 {
 	if (g_gs_renderer)
 		g_gs_renderer->StopGSDump();
+}
+
+namespace GSDumpScheduler
+{
+	namespace
+	{
+		struct ScheduledDump
+		{
+			u32 frame; ///< absolute frame the dump starts on
+			u32 frames; ///< number of frames it spans, 1 for a single-frame dump
+		};
+
+		std::vector<ScheduledDump> s_scheduled;
+		std::string s_directory;
+		u32 s_interval = 0;
+		u32 s_stop_frame = 0;
+		bool s_has_stop_frame = false;
+		u32 s_frame_number = 0;
+		u32 s_next_free_frame = 0;
+		bool s_shutdown_requested = false;
+
+		// std::from_chars() stops happily at trailing garbage, which would silently turn a
+		// range handed to -gsdumpframes into the wrong single frame. Require the whole token.
+		std::optional<u32> ParseFrameNumber(const std::string_view str)
+		{
+			std::string_view remainder;
+			const std::optional<u32> value = StringUtil::FromChars<u32>(str, 10, &remainder);
+			if (!value.has_value() || !remainder.empty())
+				return std::nullopt;
+
+			return value;
+		}
+
+		bool ParseSpec(const std::string_view spec, bool ranges)
+		{
+			bool any = false;
+
+			for (const std::string_view part : StringUtil::SplitString(spec, ',', true))
+			{
+				const std::string_view entry = StringUtil::StripWhitespace(part);
+				if (entry.empty())
+					continue;
+
+				if (ranges)
+				{
+					const std::string_view::size_type sep = entry.find('-');
+					if (sep == std::string_view::npos)
+						return false;
+
+					const std::optional<u32> start = ParseFrameNumber(entry.substr(0, sep));
+					const std::optional<u32> end = ParseFrameNumber(entry.substr(sep + 1));
+					if (!start.has_value() || !end.has_value() || end.value() < start.value())
+						return false;
+
+					s_scheduled.push_back({start.value(), (end.value() - start.value()) + 1});
+				}
+				else
+				{
+					const std::optional<u32> frame = ParseFrameNumber(entry);
+					if (!frame.has_value())
+						return false;
+
+					s_scheduled.push_back({frame.value(), 1u});
+				}
+
+				any = true;
+			}
+
+			return any;
+		}
+	} // namespace
+} // namespace GSDumpScheduler
+
+bool GSDumpScheduler::AddFrames(const std::string_view spec)
+{
+	return ParseSpec(spec, false);
+}
+
+bool GSDumpScheduler::AddRanges(const std::string_view spec)
+{
+	return ParseSpec(spec, true);
+}
+
+void GSDumpScheduler::SetInterval(u32 interval)
+{
+	s_interval = interval;
+}
+
+void GSDumpScheduler::SetStopFrame(u32 frame)
+{
+	s_stop_frame = frame;
+	s_has_stop_frame = true;
+}
+
+void GSDumpScheduler::SetOutputDirectory(std::string directory)
+{
+	s_directory = std::move(directory);
+}
+
+bool GSDumpScheduler::IsActive()
+{
+	return (!s_scheduled.empty() || s_interval > 0 || s_has_stop_frame);
+}
+
+void GSDumpScheduler::OnVSync()
+{
+	if (!IsActive())
+		return;
+
+	const u32 frame = s_frame_number++;
+
+	// Don't stack requests on top of a dump which is still being written out.
+	if (frame < s_next_free_frame)
+		return;
+
+	if (s_has_stop_frame && frame >= s_stop_frame)
+	{
+		if (!s_shutdown_requested)
+		{
+			s_shutdown_requested = true;
+			Console.WriteLnFmt("(GSDumpScheduler) Reached stop frame {}, shutting down VM.", frame);
+			Host::RequestVMShutdown(false, false, false);
+		}
+
+		return;
+	}
+
+	u32 dump_frames = 0;
+	for (const ScheduledDump& dump : s_scheduled)
+	{
+		if (dump.frame == frame && dump.frames > dump_frames)
+			dump_frames = dump.frames;
+	}
+	if (dump_frames == 0 && s_interval > 0 && (frame % s_interval) == 0)
+		dump_frames = 1;
+	if (dump_frames == 0)
+		return;
+
+	const std::string& directory = s_directory.empty() ? EmuFolders::Snapshots : s_directory;
+	if (!FileSystem::EnsureDirectoryExists(directory.c_str(), true))
+	{
+		Console.ErrorFmt("(GSDumpScheduler) Failed to create output directory '{}'.", directory);
+		s_scheduled.clear();
+		s_interval = 0;
+		return;
+	}
+
+	// QueueSnapshot() only honours a caller-provided path when it ends in .png; the dump is written
+	// alongside the screenshot with the same base name.
+	std::string path = Path::Combine(directory, fmt::format("frame_{:06d}.png", frame));
+
+	// The renderer needs one extra vsync after the last captured frame to close the dump out.
+	s_next_free_frame = frame + dump_frames + 1;
+
+	Console.WriteLnFmt("(GSDumpScheduler) Queuing {}-frame GS dump at frame {} to '{}'.",
+		dump_frames, frame, path);
+
+	MTGS::RunOnGSThread([path = std::move(path), dump_frames]() { GSQueueSnapshot(path, dump_frames); });
+}
+
+bool GSDumpScheduler::IsConfigured()
+{
+	return IsActive() || !s_directory.empty();
+}
+
+void GSDumpScheduler::Reset()
+{
+	s_scheduled.clear();
+	s_directory.clear();
+	s_interval = 0;
+	s_stop_frame = 0;
+	s_has_stop_frame = false;
+	s_frame_number = 0;
+	s_next_free_frame = 0;
+	s_shutdown_requested = false;
 }
 
 bool GSBeginCapture(std::string filename)

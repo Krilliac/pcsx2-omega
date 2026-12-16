@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0+
 
 #include "DebugTools/Breakpoints.h"
+#include "GS/GS.h"
 #include "OmegaGdbRSP.h"
+#include "OmegaGdbServer.h"
 
 #include <gtest/gtest.h>
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -405,4 +410,190 @@ TEST(OmegaGdbRSP, ExactRemovalPreservesOverlappingBreakpoint)
 	EXPECT_FALSE(breakpoints[0].temporary);
 	EXPECT_EQ(breakpoints[1].cpu, BREAKPOINT_IOP);
 	EXPECT_FALSE(BreakPointHelpers::EraseExact(breakpoints, BREAKPOINT_EE, 0x00100000, true));
+}
+
+namespace
+{
+	class ScopedEnvVar
+	{
+	public:
+		explicit ScopedEnvVar(const char* name)
+			: m_name(name)
+		{
+			if (const char* current = std::getenv(name))
+				m_previous = std::string(current);
+		}
+
+		~ScopedEnvVar()
+		{
+			if (m_previous.has_value())
+				Set(m_previous->c_str());
+			else
+				Unset();
+		}
+
+		void Set(const char* value)
+		{
+#ifdef _WIN32
+			_putenv_s(m_name.c_str(), value);
+#else
+			setenv(m_name.c_str(), value, 1);
+#endif
+		}
+
+		void Unset()
+		{
+#ifdef _WIN32
+			_putenv_s(m_name.c_str(), "");
+#else
+			unsetenv(m_name.c_str());
+#endif
+		}
+
+	private:
+		std::string m_name;
+		std::optional<std::string> m_previous;
+	};
+
+	struct ScopedGsDumpSchedulerReset
+	{
+		ScopedGsDumpSchedulerReset() { GSDumpScheduler::Reset(); }
+		~ScopedGsDumpSchedulerReset() { GSDumpScheduler::Reset(); }
+	};
+} // namespace
+
+TEST(OmegaGdbRSP, TargetXmlChunkedTransferReassemblesByteForByte)
+{
+	const std::string& expected = OmegaGdbRSP::TargetXml();
+	EXPECT_EQ(expected.size(), 9018U);
+
+	std::string reassembled;
+	size_t offset = 0;
+	int chunks = 0;
+	while (true)
+	{
+		char query[128];
+		std::snprintf(query, sizeof(query), "qXfer:features:read:target.xml:%zx,400", offset);
+		std::string reply;
+		ASSERT_TRUE(OmegaGdbRSP::HandleQuery(query, &reply));
+		ASSERT_FALSE(reply.empty());
+		ASSERT_LE(reply.size(), OmegaGdbRSP::MAX_PACKET_PAYLOAD);
+		const char prefix = reply.front();
+		ASSERT_TRUE(prefix == 'm' || prefix == 'l');
+		reassembled.append(reply.data() + 1, reply.size() - 1);
+		offset += reply.size() - 1;
+		++chunks;
+		ASSERT_LT(chunks, 32);
+		if (prefix == 'l')
+			break;
+	}
+
+	EXPECT_EQ(reassembled, expected);
+
+	std::string reply;
+	ASSERT_TRUE(OmegaGdbRSP::HandleQuery("qXfer:features:read:target.xml:bad,10", &reply));
+	EXPECT_EQ(reply, "E01");
+	ASSERT_TRUE(OmegaGdbRSP::HandleQuery("qXfer:features:read:target.xml:0,10,20", &reply));
+	EXPECT_EQ(reply, "E01");
+	EXPECT_FALSE(OmegaGdbRSP::HandleQuery("qXfer:features:read:other.xml:0,10", &reply));
+	ASSERT_TRUE(OmegaGdbRSP::HandleQuery("qSupported", &reply));
+	EXPECT_EQ(reply, "PacketSize=1000;qXfer:features:read+");
+}
+
+TEST(OmegaGdbRSP, MemoryReadAndParserExactBoundaries)
+{
+	const std::optional<OmegaGdbRSP::MemoryReadRequest> top =
+		OmegaGdbRSP::ParseMemoryRead("mffffffff,1");
+	ASSERT_TRUE(top.has_value());
+	EXPECT_EQ(top->address, 0xffffffffU);
+	EXPECT_EQ(top->length, 1U);
+	EXPECT_FALSE(OmegaGdbRSP::ParseMemoryRead("mffffffff,2").has_value());
+	EXPECT_FALSE(OmegaGdbRSP::ParseMemoryRead("m00100000,801").has_value());
+
+	// Exact MAX_PACKET_PAYLOAD raw payload succeeds; +1 fails closed.
+	OmegaGdbRSP::PacketParser parser;
+	const std::string max_payload(OmegaGdbRSP::MAX_PACKET_PAYLOAD, 'a');
+	const OmegaGdbRSP::ParserEvent ok = FeedPacket(&parser, OmegaGdbRSP::FramePacket(max_payload));
+	EXPECT_EQ(ok.kind, OmegaGdbRSP::ParserEventKind::Packet);
+	EXPECT_EQ(ok.payload.size(), OmegaGdbRSP::MAX_PACKET_PAYLOAD);
+
+	const std::string over_payload(OmegaGdbRSP::MAX_PACKET_PAYLOAD + 1, 'a');
+	const OmegaGdbRSP::ParserEvent err = FeedPacket(&parser, OmegaGdbRSP::FramePacket(over_payload));
+	EXPECT_EQ(err.kind, OmegaGdbRSP::ParserEventKind::ProtocolError);
+}
+
+TEST(OmegaGdbServer, RefusesInvalidEnvAndTraceOrGsDumpConflicts)
+{
+	ScopedEnvVar gdb_rsp("OMEGA_GDB_RSP");
+	ScopedEnvVar gdb_port("OMEGA_GDB_RSP_PORT");
+	ScopedEnvVar vum_trace("OMEGA_VUM_TRACE");
+	ScopedEnvVar frontend_trace("OMEGA_FRONTEND_TRACE");
+	ScopedEnvVar scene_trace("OMEGA_SCENE_TRACE");
+	ScopedGsDumpSchedulerReset gs_reset;
+
+	gdb_rsp.Unset();
+	gdb_port.Unset();
+	vum_trace.Unset();
+	frontend_trace.Unset();
+	scene_trace.Unset();
+
+	EXPECT_FALSE(OmegaGdbServer::IsRequested());
+	EXPECT_TRUE(OmegaGdbServer::StartForVm());
+
+	for (const char* invalid : {"0", "2", "true", "10"})
+	{
+		gdb_rsp.Set(invalid);
+		EXPECT_FALSE(OmegaGdbServer::IsRequested()) << invalid;
+		EXPECT_FALSE(OmegaGdbServer::StartForVm()) << invalid;
+	}
+
+	gdb_rsp.Set("1");
+	EXPECT_TRUE(OmegaGdbServer::IsRequested());
+
+	// Mutual exclusion with every Omega trace producer.
+	scene_trace.Set("1");
+	EXPECT_FALSE(OmegaGdbServer::StartForVm());
+	scene_trace.Unset();
+
+	frontend_trace.Set("1");
+	EXPECT_FALSE(OmegaGdbServer::StartForVm());
+	frontend_trace.Unset();
+
+	vum_trace.Set("1");
+	EXPECT_FALSE(OmegaGdbServer::StartForVm());
+	vum_trace.Unset();
+
+	// Mutual exclusion with every -gsdump* scheduler mode.
+	GSDumpScheduler::SetOutputDirectory("scratch_gsdump");
+	EXPECT_TRUE(GSDumpScheduler::IsConfigured());
+	EXPECT_FALSE(OmegaGdbServer::StartForVm());
+	GSDumpScheduler::Reset();
+	EXPECT_FALSE(GSDumpScheduler::IsConfigured());
+
+	ASSERT_TRUE(GSDumpScheduler::AddFrames("100"));
+	EXPECT_TRUE(GSDumpScheduler::IsConfigured());
+	EXPECT_FALSE(OmegaGdbServer::StartForVm());
+	GSDumpScheduler::Reset();
+
+	ASSERT_TRUE(GSDumpScheduler::AddRanges("10-20"));
+	EXPECT_TRUE(GSDumpScheduler::IsConfigured());
+	EXPECT_FALSE(OmegaGdbServer::StartForVm());
+	GSDumpScheduler::Reset();
+
+	GSDumpScheduler::SetInterval(60);
+	EXPECT_TRUE(GSDumpScheduler::IsConfigured());
+	EXPECT_FALSE(OmegaGdbServer::StartForVm());
+	GSDumpScheduler::Reset();
+
+	GSDumpScheduler::SetStopFrame(120);
+	EXPECT_TRUE(GSDumpScheduler::IsConfigured());
+	EXPECT_FALSE(OmegaGdbServer::StartForVm());
+	GSDumpScheduler::Reset();
+
+	// Invalid port values fail closed before opening any socket.
+	for (const char* bad_port : {"0", "65536", "abc", "123456"})
+	{
+		gdb_port.Set(bad_port);
+		EXPECT_FALSE(OmegaGdbServer::StartForVm()) << bad_port;
+	}
 }

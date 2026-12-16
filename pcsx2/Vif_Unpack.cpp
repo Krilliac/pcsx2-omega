@@ -6,6 +6,7 @@
 #include "Vif_Dma.h"
 #include "Vif_Dynarec.h"
 #include "MTVU.h"
+#include "OmegaSceneTrace.h"
 #include "OmegaVumReadTrace.h"
 
 enum UnpackOffset {
@@ -340,8 +341,26 @@ _vifT int nVifUnpack(const u8* data)
 	s32        size   = ret << 2;
 
 	if constexpr (idx == 1)
+	{
+		OmegaSceneTrace::Vif1UnpackSample scene_sample;
+		scene_sample.source = reinterpret_cast<const u32*>(data);
+		scene_sample.source_word_count = static_cast<u32>(ret);
+		scene_sample.remaining_output_element_count_before = static_cast<u32>(vifRegs.num);
+		scene_sample.buffered_prefix_bytes = static_cast<u32>(v.bSize);
+		scene_sample.vu_destination = static_cast<u32>(vif.tag.addr);
+		scene_sample.cl = static_cast<u16>(vifRegs.cycle.cl);
+		scene_sample.wl = static_cast<u16>(vifRegs.cycle.wl);
+		scene_sample.vn = static_cast<u8>((vif.cmd >> 2) & 0x3);
+		scene_sample.vl = static_cast<u8>(vif.cmd & 0x3);
+		scene_sample.mode = static_cast<u8>(vifRegs.mode & 0x3);
+		scene_sample.unsigned_values = vif.usn != 0;
+		scene_sample.masked = (vif.cmd & 0x10) != 0;
+		scene_sample.fill = isFill;
+		OmegaSceneTrace::OnVif1Unpack(scene_sample);
+
 		OmegaVumReadTrace::OnVif1Unpack(reinterpret_cast<const u32*>(data),
 			static_cast<u32>(ret), static_cast<u32>(vifRegs.num));
+	}
 
 	if (ret == vif.tag.size) // Full Transfer
 	{

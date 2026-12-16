@@ -12,6 +12,7 @@
 #include "COP0.h"
 #include "MTVU.h"
 #include "OmegaFrontendTrace.h"
+#include "OmegaSceneTrace.h"
 #include "OmegaVumReadTrace.h"
 #include "VMManager.h"
 
@@ -807,12 +808,14 @@ int isMemcheckNeeded(u32 pc)
 	const size_t memcheck_count = CBreakPoints::GetNumMemchecks();
 	const bool vum_trace_armed = OmegaVumReadTrace::IsArmed();
 	const bool frontend_trace_armed = OmegaFrontendTrace::IsArmed();
-	if ((vum_trace_armed || frontend_trace_armed) && memcheck_count != 0)
+	const bool scene_trace_armed = OmegaSceneTrace::IsCpuArmed();
+	if ((vum_trace_armed || frontend_trace_armed || scene_trace_armed) && memcheck_count != 0)
 	{
 		OmegaVumReadTrace::OnOrdinaryMemcheckDetected();
 		OmegaFrontendTrace::OnOrdinaryMemcheckDetected();
+		OmegaSceneTrace::OnOrdinaryMemcheckDetected();
 	}
-	if (!vum_trace_armed && !frontend_trace_armed && memcheck_count == 0)
+	if (!vum_trace_armed && !frontend_trace_armed && !scene_trace_armed && memcheck_count == 0)
 		return 0;
 
 	u32 addr = pc;
@@ -821,7 +824,7 @@ int isMemcheckNeeded(u32 pc)
 		// Ordinary memchecks retain their historical delay-slot lookahead. The research trace
 		// is emitted from the generated delay-slot path so annulled branch-likely slots and
 		// link-register writes have their real execution semantics.
-		if ((vum_trace_armed || frontend_trace_armed) && memcheck_count == 0)
+		if ((vum_trace_armed || frontend_trace_armed || scene_trace_armed) && memcheck_count == 0)
 			return 0;
 		addr += 4;
 	}
@@ -829,7 +832,8 @@ int isMemcheckNeeded(u32 pc)
 	u32 op = memRead32(addr);
 	const OPCODE& opcode = GetInstruction(op);
 
-	if ((frontend_trace_armed && OmegaFrontendTrace::WantsEeLoadSite(addr)) ||
+	if ((scene_trace_armed && OmegaSceneTrace::WantsEeAccessSite(addr)) ||
+		(frontend_trace_armed && OmegaFrontendTrace::WantsEeLoadSite(addr)) ||
 		((opcode.flags & IS_MEMORY) && (memcheck_count != 0 || ((opcode.flags & IS_STORE) == 0 && vum_trace_armed))))
 		return addr == pc ? 1 : 2;
 

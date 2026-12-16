@@ -2160,6 +2160,12 @@ void QtHost::PrintCommandLineHelp(const std::string_view progname)
 	std::fprintf(stderr, "  -debugger: Open debugger and break on entry point.\n");
 	std::fprintf(stderr, "  -turbo: Enters turbo (fast forward) mode after starting.\n");
 	std::fprintf(stderr, "  -unlimited: Enters unlimited (fast forward) mode after starting.\n");
+	std::fprintf(stderr, "  -gsdumpdir <path>: Directory to write scheduled GS dumps to. Defaults to the snapshots folder.\n");
+	std::fprintf(stderr, "  -gsdumpframes <list>: Saves a single frame GS dump at each comma-separated absolute frame number, e.g. '100,220,340'.\n");
+	std::fprintf(stderr, "  -gsdumprange <list>: Saves a multi frame GS dump over each comma-separated inclusive frame range, e.g. '100-140,300-310'.\n");
+	std::fprintf(stderr, "  -gsdumpevery <frames>: Saves a single frame GS dump every N frames.\n");
+	std::fprintf(stderr, "  -gsdumpstop <frame>: Shuts the virtual machine down once the given frame is reached.\n");
+	std::fprintf(stderr, "    Frame zero is the first emulated frame, i.e. the frame after any '-statefile' state has loaded.\n");
 #ifdef ENABLE_RAINTEGRATION
 	std::fprintf(stderr, "  -raintegration: Use RAIntegration instead of built-in achievement support.\n");
 #endif
@@ -2321,6 +2327,47 @@ bool QtHost::ParseCommandLineOptions(const QStringList& args, std::shared_ptr<VM
 			else if (CHECK_ARG(QStringLiteral("-unlimited")))
 			{
 				AutoBoot(autoboot)->start_unlimited = true;
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-gsdumpdir")))
+			{
+				GSDumpScheduler::SetOutputDirectory((++it)->toStdString());
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-gsdumpframes")))
+			{
+				const std::string spec((++it)->toStdString());
+				if (!GSDumpScheduler::AddFrames(spec))
+				{
+					fmt::print(stderr, "Invalid -gsdumpframes specification: '{}'\n", spec);
+					return false;
+				}
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-gsdumprange")))
+			{
+				const std::string spec((++it)->toStdString());
+				if (!GSDumpScheduler::AddRanges(spec))
+				{
+					fmt::print(stderr, "Invalid -gsdumprange specification: '{}'\n", spec);
+					return false;
+				}
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-gsdumpevery")))
+			{
+				const uint interval = (++it)->toUInt();
+				if (interval == 0)
+				{
+					fmt::print(stderr, "-gsdumpevery requires a non-zero frame interval.\n");
+					return false;
+				}
+				GSDumpScheduler::SetInterval(interval);
+				continue;
+			}
+			else if (CHECK_ARG_PARAM(QStringLiteral("-gsdumpstop")))
+			{
+				GSDumpScheduler::SetStopFrame((++it)->toUInt());
 				continue;
 			}
 #ifdef ENABLE_RAINTEGRATION

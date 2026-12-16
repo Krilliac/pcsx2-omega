@@ -5,6 +5,7 @@
 #include "Gif_Unit.h"
 #include "MTGS.h"
 #include "MTVU.h"
+#include "OmegaSceneTrace.h"
 #include "Host.h"
 #include "IconsFontAwesome.h"
 #include "VMManager.h"
@@ -446,6 +447,10 @@ void MTGS::MainLoop()
 				}
 				break;
 #endif
+				case Command::OmegaSceneTag:
+					OmegaSceneTrace::OnGsSubmissionTag(tag.data[0]);
+					break;
+
 				case Command::GSPacket:
 				{
 					Gif_Path& path = gifUnit.gifPath[tag.data[2]];
@@ -537,6 +542,7 @@ void MTGS::MainLoop()
 						{
 							int mask = tag.data[0];
 							MTGS_LOG("(MTGS Packet Read) ringtype=SoftReset");
+							OmegaSceneTrace::OnGsSoftReset();
 							GSgifSoftReset(mask);
 						}
 						break;
@@ -1051,12 +1057,18 @@ void MTGS::SetRunIdle(bool enabled)
 // Used in MTVU mode... MTVU will later complete a real packet
 void Gif_AddGSPacketMTVU(GS_Packet& gsPack, GIF_PATH path)
 {
+	if (OmegaSceneTrace::IsGsArmed())
+		MTGS::SendSimplePacket(MTGS::Command::OmegaSceneTag,
+			static_cast<int>(OmegaSceneTrace::CurrentSubmissionTag()), 0, 0);
 	MTGS::SendSimpleGSPacket(MTGS::Command::MTVUGSPacket, 0, 0, path);
 }
 
 void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
 {
 	//DevCon.WriteLn("Adding Completed Gif Packet [size=%x]", gsPack.size);
+	if (OmegaSceneTrace::IsGsArmed())
+		MTGS::SendSimplePacket(MTGS::Command::OmegaSceneTag,
+			static_cast<int>(OmegaSceneTrace::CurrentSubmissionTag()), 0, 0);
 	if (COPY_GS_PACKET_TO_MTGS)
 	{
 		MTGS::PrepDataPacket(path, gsPack.size / 16);
@@ -1075,6 +1087,9 @@ void Gif_AddCompletedGSPacket(GS_Packet& gsPack, GIF_PATH path)
 void Gif_AddBlankGSPacket(u32 size, GIF_PATH path)
 {
 	//DevCon.WriteLn("Adding Blank Gif Packet [size=%x]", size);
+	if (OmegaSceneTrace::IsGsArmed())
+		MTGS::SendSimplePacket(MTGS::Command::OmegaSceneTag,
+			static_cast<int>(OmegaSceneTrace::CurrentSubmissionTag()), 0, 0);
 	gifUnit.gifPath[path].readAmount.fetch_add(size);
 	MTGS::SendSimpleGSPacket(MTGS::Command::GSPacket, ~0u, size, path);
 }
